@@ -9,7 +9,8 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from common import DeliveryResult, Settlement
+from common import DEFAULT_MAX_REQUEUES, MIN_PACED_WAIT_S, DeliveryResult, OutageBackoff, Settlement
+from common.outage_backoff import DEFAULT_INITIAL_DELAY
 from neo4j.exceptions import ServiceUnavailable
 from orjson import dumps
 
@@ -17,7 +18,7 @@ import brainzgraphinator.brainzgraphinator as service
 from tests.neo4j_doubles import neo4j_transaction
 
 
-RUNTIME_REVISION = "6d0425f908e01a446b040e2993045e2afe30460e"
+RUNTIME_REVISION = "c440b6f8c23850ab20eb2851d4603cb63a58ce91"
 ROOT = Path(__file__).parent.parent
 
 
@@ -83,7 +84,7 @@ async def test_strict_delivery_rejects_missing_id() -> None:
 
 
 @pytest.mark.asyncio
-async def test_strict_delivery_requeues_unknown_failure_without_waiting() -> None:
+async def test_strict_delivery_paces_an_unknown_failure_before_requeue() -> None:
     delivery = StrictDelivery(b"not-json")
     wait = AsyncMock()
     with (
@@ -95,7 +96,38 @@ async def test_strict_delivery_requeues_unknown_failure_without_waiting() -> Non
     assert result.settlement is Settlement.REQUEUE
     assert result.error_type is not None
     assert delivery.settlements == [("nack", True)]
-    wait.assert_not_awaited()
+    wait.assert_awaited_once()
+
+
+@pytest.mark.parametrize(
+    ("handouts", "expected"),
+    [
+        (DEFAULT_MAX_REQUEUES - 1, ("nack", True)),
+        (DEFAULT_MAX_REQUEUES, ("nack", False)),
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_delivery_that_keeps_failing_is_dead_lettered_at_the_requeue_budget(handouts: int, expected: tuple[str, bool]) -> None:
+    """The broker never spends x-delivery-limit on a nack, so this budget is what ends a poison record.
+
+    The runtime grants it only to a requeue whose wait really took MIN_PACED_WAIT_S, so the wait
+    here is a real one: this proves the service's own pacing earns the budget.
+    """
+    delivery = StrictDelivery(b"not-json")
+    delivery.headers = {"x-acquired-count": handouts}
+    backoff = OutageBackoff("test", initial_delay=MIN_PACED_WAIT_S + 0.05, max_delay=MIN_PACED_WAIT_S + 0.05)
+    with (
+        patch.object(service, "shutdown_requested", False),
+        patch.object(service, "outage_backoff", backoff),
+    ):
+        result = await service.on_artist_message(delivery)  # type: ignore[arg-type]
+
+    assert delivery.settlements == [expected]
+    assert result.outcome == ("failed" if expected[1] else "redelivery_exhausted")
+
+
+def test_the_production_backoff_is_paced_enough_to_earn_the_requeue_budget() -> None:
+    assert DEFAULT_INITIAL_DELAY >= MIN_PACED_WAIT_S
 
 
 @pytest.mark.asyncio
