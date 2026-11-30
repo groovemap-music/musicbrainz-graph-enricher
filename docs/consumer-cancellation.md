@@ -82,9 +82,11 @@ Signal handling sets the shutdown flag. The main teardown path then cancels ever
 consumer before stopping background work and closing Neo4j. A delivery observed after shutdown
 has begun is left unacknowledged; closing the connection returns it to RabbitMQ once.
 
-This order protects the quorum queue's 20-delivery budget. Repeatedly nacking while a consumer is
-still subscribed can immediately redeliver the same message and exhaust that budget. The
-shutdown-delivery-churn regression test preserves this behavior.
+This order prevents a hot loop. Nacking while a consumer is still subscribed immediately
+redelivers the same message, and `x-delivery-limit` does not count a nack, so the broker never ends
+the loop; each pass only spends the runtime's
+[requeue budget](database-resilience.md#delivery-outcomes). The shutdown-delivery-churn regression
+test preserves this behavior.
 
 ## Confirmed cancellation and new extractions
 

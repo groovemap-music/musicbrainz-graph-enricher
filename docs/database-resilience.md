@@ -10,14 +10,29 @@ delivery classification and recovery behavior around those adapters.
 | --- | --- | --- |
 | Neo4j transaction succeeds | `ack` | The graph change is committed |
 | Missing or empty record `id` | `nack(requeue=False)` | Retrying an invalid identifier cannot repair it |
-| Malformed JSON | `nack(requeue=True)` | Parsing follows the generic processing-exception path |
+| Malformed JSON | outage backoff, then `nack(requeue=True)` | Parsing follows the generic processing-exception path |
 | `ServiceUnavailable`, `SessionExpired`, or `DatabaseUnavailableError` | outage backoff, then `nack(requeue=True)` | The dependency failure is transient |
-| Other processing exception | `nack(requeue=True)` | Preserve the record for another attempt |
+| Other processing exception | outage backoff, then `nack(requeue=True)` | Preserve the record for another attempt |
+| A requeue after the 500-requeue budget is spent | `nack(requeue=False)` | A delivery that keeps failing ends in the dead-letter queue |
 | Shutdown begins before processing | leave unacknowledged | Connection close returns it once without redelivery churn |
 
 Main queues are durable quorum queues with `x-delivery-limit=20`. Their dead-letter exchange and
-queue use the same durable v1 consumer identifier. Outage backoff throttles transient database
-requeues so a temporary Neo4j outage does not consume all 20 attempts in seconds.
+queue use the same durable v1 consumer identifier. On RabbitMQ 4.3.5 and 4.4.0 that limit counts
+`basic.reject` and channel or connection closes. It does not count `nack(requeue=True)`.
+
+The runtime therefore bounds requeues itself. Every requeue first waits on the outage backoff, 2 s
+doubling to 60 s. The backoff is shared by the process and reset by each successful delivery. Once
+the broker's `x-acquired-count` reaches `DEFAULT_MAX_REQUEUES` (500), `common.run_delivery`
+dead-letters the delivery, logs it at error level, and reports the outcome `redelivery_exhausted`
+(counted as `failed` in `groovemap.pipeline.messages`). The bound is a count, not a time: at the
+60 s cap it lasts about 8.3 hours, so an outage that long can dead-letter valid records, and a
+record that keeps failing on a healthy backend, where successes reset the backoff, ends sooner.
+
+The runtime's Neo4j driver also checks its health outside the connection lock and gives each probe
+5 s. An unanswered probe is tolerated only while the driver's sessions fill the connection pool and
+one has completed in the last 120 s; otherwise it counts as a failed probe, and repeated failures
+replace the driver. A `ServiceUnavailable` or `SessionExpired` raised inside a session makes the next
+checkout probe again.
 
 ```mermaid
 flowchart TD
@@ -35,7 +50,8 @@ flowchart TD
     Valid -->|yes| Write --> Result
     Result -->|success| Ack
     Result -->|known transient| Backoff --> Retry
-    Result -->|other exception| Retry
+    Result -->|other exception| Backoff
+    Retry -.->|budget spent| Reject
 ```
 
 Successful Neo4j work resets the outage backoff. Enrichment counters are collected per delivery
