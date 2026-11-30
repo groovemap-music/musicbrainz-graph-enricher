@@ -3,6 +3,16 @@
 All notable changes to this repository will be recorded here by Commitizen from
 Conventional Commits.
 
+## Unreleased
+
+### Release notes
+
+This release moves `groovemap-runtime` from `6d0425f` to `c440b6f`. No schema or configuration change. Operators will see:
+
+- **Requeues are paced and bounded.** Every requeue now waits on the outage backoff (2 s doubling to 60 s), including malformed JSON and other unexpected processing errors, which were requeued immediately before. After 500 requeues a delivery goes to the dead-letter queue, with the error log "Redelivery budget spent, dead-lettering", and counts as `failed`. `x-delivery-limit` never ended these loops, because RabbitMQ does not count `nack(requeue=True)` against it. An outage of about 8.3 hours or more can dead-letter valid records.
+- **Duration histograms have new buckets.** `db.client.operation.duration` and `messaging.client.operation.duration` now use seconds-scale buckets from 0.1 ms to 60 s. Names and units are unchanged. Percentiles from before the upgrade are not meaningful, and queries that name specific `le` values must be updated.
+- **Neo4j health probes changed.** A probe now runs outside the connection lock with a 5 s timeout. An unanswered probe is tolerated only while the sessions fill the connection pool and one has completed in the last 120 s; repeated failures otherwise replace the driver.
+
 ## v0.5.0 (2026-11-06)
 
 ### Release notes

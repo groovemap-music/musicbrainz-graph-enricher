@@ -3,6 +3,7 @@
 from unittest.mock import patch
 
 import pytest
+from common import OutageBackoff
 
 from tests.neo4j_doubles import neo4j_driver, neo4j_transaction
 
@@ -42,6 +43,20 @@ def disable_batch_mode():
     """Disable batch mode for all brainzgraphinator tests."""
     with patch("brainzgraphinator.brainzgraphinator.BATCH_MODE", False):
         yield
+
+
+@pytest.fixture(autouse=True)
+def instant_outage_backoff(monkeypatch: pytest.MonkeyPatch):
+    """Give every test a fresh, zero-delay backoff.
+
+    ``run_delivery`` waits before every requeue, so the production instance would sleep for real,
+    and its delay would keep growing from one test to the next. Tests of the pacing itself
+    install their own instance.
+    """
+    import brainzgraphinator.brainzgraphinator as service
+
+    monkeypatch.setattr(service, "outage_backoff", OutageBackoff(service.SERVICE_NAME, initial_delay=0, max_delay=0))
+    yield
 
 
 @pytest.fixture

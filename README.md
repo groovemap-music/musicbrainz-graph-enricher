@@ -64,10 +64,11 @@ compatibility but do not alter the current per-delivery transaction model.
 
 `file_complete` and `extraction_complete` events mark an entity stream complete and schedule
 its consumer for cancellation. On process shutdown, consumers are cancelled before database
-and broker teardown so new deliveries cannot churn through RabbitMQ's delivery limit. Transient
-Neo4j failures are requeued with outage backoff. Records with a missing or empty `id` are
-rejected without requeue; malformed JSON and other processing errors follow the generic requeue
-path.
+and broker teardown so new deliveries cannot be requeued in a hot loop. Records with a missing or
+empty `id` are rejected without requeue;
+malformed JSON and other processing errors follow the generic requeue path. Transient Neo4j failures
+and that generic path wait on the outage backoff before each requeue, and a delivery that keeps
+failing is dead-lettered after 500 requeues.
 
 See [consumer lifecycle](docs/consumer-cancellation.md),
 [completion signals](docs/file-completion-tracking.md), and
@@ -170,7 +171,9 @@ The runtime wrappers add `db.client.operation.duration`,
 `messaging.client.consumed.messages` and `messaging.client.operation.duration` itself because
 it registers directly with `queue.consume()`. Those shared instruments and their attribute
 contracts are authoritative in `groovemap-runtime` and the deployment metric catalog linked
-above; they are not redefined here.
+above; they are not redefined here. `db.client.operation.duration` and
+`messaging.client.operation.duration` both use the runtime's seconds-scale buckets, 0.1 ms to
+60 s.
 
 ### Spans
 
