@@ -683,7 +683,7 @@ class TestMessageHandling:
 
         A still-subscribed consumer would be redelivered a nacked message within
         milliseconds, burning one quorum x-delivery-count
-        per cycle until x-delivery-limit=20 dead-letters a perfectly valid record.
+        per cycle in a hot loop that x-delivery-limit never ends.
         Leaving it unsettled defers redelivery to connection close.
         """
         mock_message = AsyncMock(spec=AbstractIncomingMessage)
@@ -2319,7 +2319,7 @@ class TestOutageRequeueBackoff:
     @patch("brainzgraphinator.brainzgraphinator.shutdown_requested", False)
     async def test_neo4j_outage_engages_throttle(self, mock_neo4j_driver: MagicMock, sample_artist_record: dict[str, Any]) -> None:
         """Prefetch here is 200, so an unthrottled outage puts 200 messages on
-        the redelivery treadmill at once and dead-letters them within minutes.
+        the redelivery treadmill at once and spends their requeue budget.
         """
         from common.outage_backoff import OutageBackoff
 
