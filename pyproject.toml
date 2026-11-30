@@ -58,7 +58,7 @@ packages = ["brainzgraphinator"]
 exclude-newer = "7 days"
 
 [tool.uv.sources]
-groovemap-runtime = { git = "https://github.com/groovemap-music/python-libraries.git", rev = "6d0425f908e01a446b040e2993045e2afe30460e" }
+groovemap-runtime = { git = "https://github.com/groovemap-music/python-libraries.git", rev = "c440b6f8c23850ab20eb2851d4603cb63a58ce91" }
 
 [tool.ruff]
 extend-exclude = ["brainzgraphinator/catalog_contract.py"]

@@ -15,6 +15,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from aio_pika.abc import AbstractIncomingMessage
 from common import telemetry
+from common.runtime_metrics import SECONDS_DURATION_BUCKETS
 from common.telemetry import setup_telemetry, shutdown_telemetry
 from neo4j.exceptions import ServiceUnavailable
 from opentelemetry.sdk.metrics import MeterProvider as SdkMeterProvider
@@ -317,6 +318,17 @@ class TestConsumersActiveGauge:
 
 
 # ── messaging.client.consumed.messages / operation.duration (local fallback) ─
+
+
+class TestMessagingDurationBuckets:
+    """messaging.client.operation.duration uses the runtime's seconds-scale buckets."""
+
+    @pytest.mark.asyncio
+    async def test_seconds_scale_bucket_boundaries(self, collector: Collector) -> None:
+        bgmod._record_consumed_message("queue", 0.03, None)
+
+        point = collector.point_for("messaging.client.operation.duration", **{"messaging.destination.name": "queue"})
+        assert tuple(point.explicit_bounds) == SECONDS_DURATION_BUCKETS
 
 
 class TestMessagingConsumedFallback:

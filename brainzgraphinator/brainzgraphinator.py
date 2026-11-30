@@ -34,6 +34,7 @@ from common import (
     shutdown_telemetry,
     start_event_loop_monitor,
 )
+from common.runtime_metrics import SECONDS_DURATION_BUCKETS
 from common.telemetry import get_meter, provider_generation
 from neo4j.exceptions import ServiceUnavailable, SessionExpired
 from orjson import loads
@@ -91,8 +92,9 @@ last_message_time = {
 }
 completed_files: set[str] = set()  # Track which files have completed processing
 
-# Throttles requeues while Neo4j is unavailable, so an outage cannot burn the
-# quorum queue's x-delivery-limit budget and dead-letter valid records.
+# Paces every requeue, because nothing else does: RabbitMQ 4.3.5 and 4.4.0 do not spend
+# x-delivery-limit on nack(requeue=True). A paced requeue earns common.run_delivery's budget
+# (DEFAULT_MAX_REQUEUES, read from x-acquired-count), past which the delivery is dead-lettered.
 outage_backoff = OutageBackoff(SERVICE_NAME)
 
 # Consumer management
@@ -237,6 +239,7 @@ def _build_instruments() -> dict[str, Any]:
             MESSAGING_OPERATION_DURATION,
             unit="s",
             description="Duration of a messaging client operation.",
+            explicit_bucket_boundaries_advisory=list(SECONDS_DURATION_BUCKETS),
         ),
     }
 
@@ -449,7 +452,7 @@ delivery_observer = MusicBrainzDeliveryObserver()
 
 
 def classify_delivery_failure(error: BaseException) -> FailureKind:
-    """Classify database outages that require throttled broker redelivery."""
+    """Classify a failed delivery; database outages are transient."""
     if isinstance(error, (ServiceUnavailable, SessionExpired, DatabaseUnavailableError)):
         return FailureKind.TRANSIENT
     return FailureKind.DETERMINISTIC
@@ -1000,10 +1003,10 @@ def make_message_handler(data_type: str, enrich_fn: _projections.Projection) -> 
         if shutdown_requested:
             # Leave the delivery UNACKED — never nack(requeue=True) here. The
             # consumer is still subscribed at this point, so a requeue is
-            # redelivered within milliseconds and nacked again, burning a quorum
-            # x-delivery-count per cycle; at x-delivery-limit=20 valid records
-            # are dead-lettered within a second of a routine restart. Returning
-            # without settling lets the connection close requeue them exactly once.
+            # redelivered within milliseconds and nacked again, in a hot loop that
+            # x-delivery-limit never ends. Returning without settling lets the
+            # connection close requeue them exactly once, which spends one
+            # x-delivery-count.
             logger.debug("🛑 Shutdown requested, leaving message unacked for redelivery")
             return DeliveryResult(Settlement.DEFER, "shutdown")
 
@@ -1079,8 +1082,9 @@ def make_message_handler(data_type: str, enrich_fn: _projections.Projection) -> 
                     f"❌ Failed to process {data_type} MusicBrainz message",
                     error=str(e),
                 )
-                # Preserve the existing immediate requeue default for unknown failures. Known
-                # database outages escape to the classifier and wait exactly once.
+                # Unknown failures are requeued. common.run_delivery waits on the outage
+                # backoff first, and dead-letters the delivery once its budget is spent.
+                # Known database outages escape to the classifier and wait exactly once.
                 return DeliveryResult(Settlement.REQUEUE, "failed", type(e).__name__)
 
         return await run_delivery(
