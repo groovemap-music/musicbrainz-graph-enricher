@@ -13,8 +13,10 @@ runner starts pinned image
 with disposable local credentials, publishes only a random loopback Bolt port, and removes the
 container after the tests. The default `just check` remains network- and service-free.
 
-`just image` builds the repository-named `musicbrainz-graph-enricher:local` image, installing its
-dependencies from a hashed export of `uv.lock` that `just prepare-runtime-wheel` writes. It then
+`just image` builds the repository-named `musicbrainz-graph-enricher:local` image. Its dependencies come
+from a hashed export of `uv.lock`, installed as prebuilt wheels only, and the two first-party wheels
+(this project and `groovemap-runtime`) that `just prepare-runtime-wheel` builds and stages, so the
+image build fetches no build backend. It then
 verifies the installed service import and the numeric non-root runtime identity, and `just
 image-deps-check` verifies that the image holds exactly the distributions `uv.lock` pins. `just
 release-dry-run` produces local checksums, an SBOM, third-party notices, and provenance without
