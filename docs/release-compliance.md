@@ -18,6 +18,12 @@ installed service import, and checks its numeric non-root runtime identity. `jus
 release-dry-run` produces local checksums, an SBOM, third-party notices, and provenance without
 creating a tag, upload, release, or repository setting.
 
+A version-tag release publishes one multi-platform image index for `linux/amd64` and
+`linux/arm64`. Each platform builds on a native runner, which runs only `just setup` and `just
+prepare-runtime-wheel` before the image build, so the Dockerfile must not copy anything that
+`just release-dry-run` produces. Deployments pin the index digest, so each host pulls its native
+image.
+
 The CI caller pins the organization Automation workflows to an immutable commit.
 **Public-library cutover: complete.** The `python-libraries` dependency is public, pinned to an
 immutable commit, and fetched without private-package credentials. Ordinary and
