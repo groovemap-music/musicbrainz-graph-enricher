@@ -6,7 +6,8 @@ image="${NEO4J_INTEGRATION_IMAGE:-neo4j:2026-community@sha256:dbc377fb9cd8fe8dab
 password="${NEO4J_INTEGRATION_PASSWORD:-integration-test-password}"
 
 cleanup() {
-    docker rm --force "${container}" >/dev/null 2>&1 || true
+    # --volumes also removes the container's anonymous data/log volumes (named volumes are kept).
+    docker rm --force --volumes "${container}" >/dev/null 2>&1 || true
 }
 trap cleanup EXIT
 
