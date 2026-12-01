@@ -59,6 +59,11 @@ image: prepare-runtime-wheel
     bash scripts/build-image.sh
     docker run --rm --entrypoint /app/.venv/bin/python musicbrainz-graph-enricher:local -c 'import brainzgraphinator.brainzgraphinator'
     test "$(docker run --rm --entrypoint /usr/bin/id musicbrainz-graph-enricher:local -u):$(docker run --rm --entrypoint /usr/bin/id musicbrainz-graph-enricher:local -g)" = "1000:1000"
+    just image-deps-check
+
+# The built image's installed distributions must be exactly the set uv.lock pins.
+image-deps-check:
+    uv run python scripts/check-image-deps.py musicbrainz-graph-enricher:local
 
 bump-preview:
     uv run python scripts/check_bump_preview.py
