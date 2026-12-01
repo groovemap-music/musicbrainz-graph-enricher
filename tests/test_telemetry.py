@@ -331,6 +331,33 @@ class TestMessagingDurationBuckets:
         assert tuple(point.explicit_bounds) == SECONDS_DURATION_BUCKETS
 
 
+def _bucket_for(point: Any) -> tuple[float, float]:
+    """Return the (lower, upper] bounds of the one bucket holding the point's sole observation."""
+    bounds = (0.0, *point.explicit_bounds, float("inf"))
+    filled = [i for i, count in enumerate(point.bucket_counts) if count]
+    assert len(filled) == 1, f"expected one populated bucket, got {filled}"
+    index = filled[0]
+    return bounds[index], bounds[index + 1]
+
+
+class TestPipelineSecondsBuckets:
+    """groovemap.pipeline.* duration histograms use the runtime's seconds-scale buckets."""
+
+    def test_message_duration_30ms_lands_in_25_50ms_bucket(self, collector: Collector) -> None:
+        bgmod._record_message_duration("artists", 0.03)
+
+        point = collector.point_for("groovemap.pipeline.message.duration", source="musicbrainz", entity="artists")
+        assert tuple(point.explicit_bounds) == SECONDS_DURATION_BUCKETS
+        assert _bucket_for(point) == (0.025, 0.05)
+
+    def test_batch_flush_duration_30ms_lands_in_25_50ms_bucket(self, collector: Collector) -> None:
+        bgmod._record_batch_flush("artists", 3, 0.03, "committed")
+
+        point = collector.point_for("groovemap.pipeline.batch.flush.duration", store="neo4j", entity="artists", outcome="committed")
+        assert tuple(point.explicit_bounds) == SECONDS_DURATION_BUCKETS
+        assert _bucket_for(point) == (0.025, 0.05)
+
+
 class TestMessagingConsumedFallback:
     """The local observer records the service-specific metrics around run_delivery."""
 
