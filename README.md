@@ -173,7 +173,7 @@ it registers directly with `queue.consume()`. Those shared instruments and their
 contracts are authoritative in `groovemap-runtime` and the deployment metric catalog linked
 above; they are not redefined here. `db.client.operation.duration` and
 `messaging.client.operation.duration` both use the runtime's seconds-scale buckets, 0.1 ms to
-60 s.
+60 s. The two `groovemap.pipeline.*` duration histograms above (`s` unit) use the same buckets.
 
 ### Spans
 

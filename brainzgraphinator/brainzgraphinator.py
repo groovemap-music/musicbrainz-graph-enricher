@@ -216,6 +216,7 @@ def _build_instruments() -> dict[str, Any]:
             PIPELINE_MESSAGE_DURATION,
             unit="s",
             description="Duration of handling one pipeline message.",
+            explicit_bucket_boundaries_advisory=list(SECONDS_DURATION_BUCKETS),
         ),
         PIPELINE_BATCH_SIZE: meter.create_histogram(
             PIPELINE_BATCH_SIZE,
@@ -226,6 +227,7 @@ def _build_instruments() -> dict[str, Any]:
             PIPELINE_BATCH_FLUSH_DURATION,
             unit="s",
             description="Duration of flushing records to the store.",
+            explicit_bucket_boundaries_advisory=list(SECONDS_DURATION_BUCKETS),
         ),
         PIPELINE_CONSUMERS_ACTIVE: meter.create_up_down_counter(
             PIPELINE_CONSUMERS_ACTIVE,
