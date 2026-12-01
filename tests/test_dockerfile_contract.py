@@ -54,11 +54,34 @@ def test_dependencies_are_installed_from_the_hashed_lock_export() -> None:
     installs = [command.removeprefix("RUN ") for command in installs if "uv pip install" in command]
 
     assert installs == [
-        "uv pip install --python /app/.venv/bin/python --require-hashes --requirements /wheels/requirements.txt",
-        # Only the two source-built distributions, and neither may pull anything in.
-        "uv pip install --python /app/.venv/bin/python --no-deps /wheels/*.whl .",
+        # Third-party distributions: hashed, and wheels only, so no sdist build backend is fetched.
+        "uv pip install --no-config --python /app/.venv/bin/python --require-hashes --only-binary :all: --requirements /wheels/requirements.txt",
+        # The two first-party wheels, staged by prepare-runtime-wheel; neither may pull anything in.
+        "uv pip install --no-config --python /app/.venv/bin/python --no-deps /wheels/*.whl",
     ]
     assert "uv pip check --python /app/.venv/bin/python" in DOCKERFILE
+
+
+def test_image_build_copies_no_project_sources() -> None:
+    copies = [line.removeprefix("COPY ") for line in _instructions() if line.startswith("COPY ")]
+    # Only staged artifacts and the lock export reach the builder; nothing is built from source.
+    # Stage-to-stage copies (--from=builder) move the built venv, not project sources.
+    # Other flags such as --chown= are not operands, so drop them before checking.
+    for copy in (copy for copy in copies if "--from=" not in copy):
+        operands = [token for token in copy.split() if not token.startswith("--")]
+        sources = operands[:-1]
+        assert all(source.startswith(".build/") for source in sources), copy
+    assert ".build/requirements.txt /wheels/" in copies
+    assert ".build/runtime/*.whl .build/project/*.whl /wheels/" in copies
+    assert "build-backend" not in DOCKERFILE
+    assert "hatchling" not in DOCKERFILE
+
+
+def test_project_wheel_is_staged_for_the_image() -> None:
+    script = (ROOT / "scripts" / "prepare-runtime-wheel.sh").read_text()
+    assert "mkdir -p .build/runtime .build/project" in script
+    assert "find .build/runtime .build/project -type f -name '*.whl' -delete" in script
+    assert "uv build --wheel --out-dir .build/project ." in script
 
 
 def test_lock_export_is_frozen_and_keeps_hashes() -> None:
