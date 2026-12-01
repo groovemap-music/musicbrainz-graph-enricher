@@ -47,3 +47,32 @@ def test_image_does_not_persist_credential_placeholders() -> None:
         if instruction.startswith("ENV "):
             keys = (assignment.split("=", 1)[0] for assignment in shlex.split(instruction.removeprefix("ENV ")))
             assert not [key for key in keys if SENSITIVE_ENV.search(key)]
+
+
+def test_dependencies_are_installed_from_the_hashed_lock_export() -> None:
+    installs = [command.strip() for line in _instructions() if line.startswith("RUN ") for command in line.split("&&")]
+    installs = [command.removeprefix("RUN ") for command in installs if "uv pip install" in command]
+
+    assert installs == [
+        "uv pip install --python /app/.venv/bin/python --require-hashes --requirements /wheels/requirements.txt",
+        # Only the two source-built distributions, and neither may pull anything in.
+        "uv pip install --python /app/.venv/bin/python --no-deps /wheels/*.whl .",
+    ]
+    assert "uv pip check --python /app/.venv/bin/python" in DOCKERFILE
+
+
+def test_lock_export_is_frozen_and_keeps_hashes() -> None:
+    script = (ROOT / "scripts" / "prepare-runtime-wheel.sh").read_text()
+    export = script[script.index("uv export") :].replace("\\\n", " ").splitlines()[0].split()
+
+    for flag in ("--frozen", "--no-dev", "--no-emit-project"):
+        assert flag in export
+    assert export[export.index("--output-file") + 1] == ".build/requirements.txt"
+    assert "--no-hashes" not in export
+
+
+def test_image_recipe_holds_the_built_image_to_the_lock() -> None:
+    justfile = (ROOT / "Justfile").read_text()
+    recipe = justfile.split("\nimage: prepare-runtime-wheel\n", 1)[1].split("\n\n", 1)[0]
+
+    assert "just image-deps-check" in recipe
