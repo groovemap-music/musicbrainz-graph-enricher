@@ -70,7 +70,7 @@ bump-preview:
 
 # Update local version metadata and changelog only; do not commit, tag, push, or publish.
 # The wrapper keeps hand-written Unreleased notes under "### Release notes" (vendored unmodified from
-# groovemap-music/automation scripts/bump_keeping_release_notes.py at 63ea12036e3200aaf25c4816499f921ceeb76ffb).
+# groovemap-music/automation scripts/bump_keeping_release_notes.py at d55ef787d397054b781473162aa6d475a9f376d9).
 bump:
     uv run python scripts/bump_keeping_release_notes.py
     uv lock
