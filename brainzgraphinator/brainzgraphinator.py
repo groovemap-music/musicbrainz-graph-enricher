@@ -157,6 +157,9 @@ connection_check_task: asyncio.Task[None] | None = None
 
 # Global shutdown flag
 shutdown_requested = False
+# Signal number recorded by signal_handler, and whether main() has logged its receipt yet.
+_received_signum: int | None = None
+_shutdown_request_logged = False
 
 # Lock for safely merging enrichment stats from concurrent handlers
 # Lazy-initialized in first async method to avoid binding to wrong event loop
@@ -563,10 +566,25 @@ def _get_enrichment_stats_snapshot() -> dict[str, int]:
 
 
 def signal_handler(signum: int, _frame: Any) -> None:
-    """Handle shutdown signals gracefully."""
-    global shutdown_requested
-    logger.info("🛑 Received signal, initiating graceful shutdown...", signum=signum)
+    """Record a shutdown request. Performs no I/O.
+
+    CPython runs this between bytecodes of the main thread, so it can interrupt a stdout
+    write already in progress; logging from here re-enters that write and raises
+    ``RuntimeError: reentrant call inside <stdout>``. The receipt is logged from normal
+    code by ``_log_shutdown_request``.
+    """
+    global shutdown_requested, _received_signum
+    _received_signum = signum
     shutdown_requested = True
+
+
+def _log_shutdown_request() -> None:
+    """Log the signal recorded by ``signal_handler``, once, from normal (non-signal) code."""
+    global _shutdown_request_logged
+    if _received_signum is None or _shutdown_request_logged:
+        return
+    _shutdown_request_logged = True
+    logger.info("🛑 Received signal, initiating graceful shutdown...", signum=_received_signum)
 
 
 async def _cancel_consumer(data_type: str, consumer_tag: str, queue: Any) -> bool:
@@ -1401,6 +1419,7 @@ async def main() -> int:
     if amqp_connection is None:
         # The retry loop only exits without a connection when a signal arrived mid-startup.
         if shutdown_requested:
+            _log_shutdown_request()
             logger.info("🛑 Shutdown requested before the AMQP connection was established")
             shutdown_telemetry()
             return EXIT_OK
@@ -1443,6 +1462,7 @@ async def main() -> int:
         except asyncio.CancelledError:
             logger.info("🛑 Main loop cancelled")
         finally:
+            _log_shutdown_request()
             # Stop new deliveries FIRST, before the multi-second flush/teardown
             # below: a still-subscribed consumer keeps being handed messages it
             # can only leave unacked.
