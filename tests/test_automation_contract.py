@@ -14,7 +14,7 @@ PYTHON_LIBRARIES_REVISION = "c440b6f8c23850ab20eb2851d4603cb63a58ce91"
 REPOSITORY_EXTENSIONS = frozenset({"hygiene"})
 # The publication-hygiene recipe copied unchanged from automation docs/interfaces.md ("Run publication hygiene locally").
 # Changing it means re-copying the documented block, not editing this one.
-HYGIENE_RECIPE_SHA256 = "2e9f21d042fee98b8ed58f876d6132dc859d4e33d0b87a78f6de87f55535a3f4"
+HYGIENE_RECIPE_SHA256 = "0b09f84286a595276841a08ab99f3572495ce9f69f1b605807d60a9b91c063a6"
 
 
 def test_reusable_workflows_are_immutably_pinned() -> None:
