@@ -1,14 +1,20 @@
 """Static contracts for immutable, fail-closed repository automation."""
 
+import hashlib
 import json
 import re
 from pathlib import Path
 
 
 ROOT = Path(__file__).parent.parent
-AUTOMATION_CI_REVISION = "9c0473aa7042f4cd78939d4a4e8254af879c501d"
-AUTOMATION_RELEASE_REVISION = "d55ef787d397054b781473162aa6d475a9f376d9"
+AUTOMATION_CI_REVISION = "233a6a1d2c29f8c8fe6a7c36b19dc385936a044c"
+AUTOMATION_RELEASE_REVISION = "233a6a1d2c29f8c8fe6a7c36b19dc385936a044c"
 PYTHON_LIBRARIES_REVISION = "c440b6f8c23850ab20eb2851d4603cb63a58ce91"
+# Recipes beyond the shared capability vocabulary (automation docs/justfile-contract.md, "Repository-specific extensions").
+REPOSITORY_EXTENSIONS = frozenset({"hygiene"})
+# The publication-hygiene recipe copied unchanged from automation docs/interfaces.md ("Run publication hygiene locally").
+# Changing it means re-copying the documented block, not editing this one.
+HYGIENE_RECIPE_SHA256 = "2e9f21d042fee98b8ed58f876d6132dc859d4e33d0b87a78f6de87f55535a3f4"
 
 
 def test_reusable_workflows_are_immutably_pinned() -> None:
@@ -159,6 +165,23 @@ def test_neo4j_scripts_remove_their_anonymous_volumes_on_cleanup() -> None:
         script = (ROOT / "scripts" / name).read_text()
         assert "trap cleanup EXIT" in script, name
         assert 'docker rm --force --volumes "${container}"' in script, name
+
+
+def test_publication_hygiene_is_a_declared_extension_wired_into_setup_and_check() -> None:
+    justfile = (ROOT / "Justfile").read_text()
+
+    for name in REPOSITORY_EXTENSIONS:
+        assert re.search(rf"^{re.escape(name)} \*args:$", justfile, re.MULTILINE), name
+
+    setup = justfile.split("\nsetup:\n", 1)[1].split("\n\n", 1)[0]
+    assert setup.splitlines()[0] == "    just hygiene --fetch"
+    check_line = next(line for line in justfile.splitlines() if line.startswith("check:"))
+    assert check_line.endswith(' && (hygiene "--base" "origin/main")')
+    assert "--fetch" not in check_line
+
+    start = justfile.index("# CI's required publication-hygiene step")
+    block = justfile[start : justfile.index("\nformat:\n", start)].rstrip("\n") + "\n"
+    assert hashlib.sha256(block.encode()).hexdigest() == HYGIENE_RECIPE_SHA256
 
 
 def test_no_renovate_or_legacy_claude_workflow_exists() -> None:

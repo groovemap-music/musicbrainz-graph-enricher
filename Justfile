@@ -4,6 +4,7 @@ default:
     @just --list
 
 setup:
+    just hygiene --fetch
     uv sync --dev --frozen
 
 source-check: format-check lint contract-check
@@ -21,7 +22,35 @@ secret-scan:
     gitleaks git --redact --no-banner
     gitleaks dir . --redact --no-banner
 
-check: source-check typecheck coverage secret-scan build install-check license-check bump-preview
+check: source-check typecheck coverage secret-scan build install-check license-check bump-preview && (hygiene "--base" "origin/main")
+
+# CI's required publication-hygiene step, at the revision this repository pins reusable-ci.yml to.
+hygiene *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    set -- {{args}}
+    pin="$(cat .github/workflows/*.yml | sed -nE 's#^[[:space:]]*(-[[:space:]]+)?uses:[[:space:]]*groovemap-music/automation/\.github/workflows/reusable-ci\.yml@([^[:space:]]+).*#\2#p' | sort -u)"
+    if [[ ! "$pin" =~ ^[0-9a-f]{40}$ ]]; then
+      echo "ERROR .github/workflows/*.yml must pin reusable-ci.yml to exactly one full commit SHA" >&2
+      exit 2
+    fi
+    cache="$(git rev-parse --git-path publication-hygiene)"
+    script="$cache/$pin.py"
+    if [[ "${1:-}" == --fetch ]]; then
+      if [[ ! -s "$script" ]]; then
+        mkdir -p "$cache"
+        git init --quiet --bare "$cache/source"
+        git --git-dir="$cache/source" fetch --quiet --depth=1 --no-tags https://github.com/groovemap-music/automation.git "$pin"
+        git --git-dir="$cache/source" show "$pin:scripts/publication-hygiene.py" > "$script.partial"
+        mv "$script.partial" "$script"
+      fi
+      exit 0
+    fi
+    if [[ ! -s "$script" ]]; then
+      echo "ERROR publication hygiene for $pin is not fetched; run: just hygiene --fetch" >&2
+      exit 2
+    fi
+    exec python3 -I -B "$script" "$@"
 
 format:
     uv run ruff format .
