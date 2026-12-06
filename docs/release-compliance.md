@@ -2,9 +2,11 @@
 
 The repository gate is credential-free and does not contact a deployment. `just check`
 verifies formatting, linting, types, tests and coverage, promoted catalog and schema contracts,
-immutable automation, package construction and installation, MIT metadata, complete Git and
-worktree secret scans, and version consistency. `just audit` adds the current network-backed
-Python vulnerability audit.
+immutable automation, publication hygiene (committed bytecode and local home paths, scanned by the
+same pinned script the reusable CI runs), package construction and installation, MIT metadata,
+complete Git and worktree secret scans, and version consistency. `just setup` fetches that pinned
+script (`just hygiene --fetch`); `just check` runs it offline. `just audit` adds the current
+network-backed Python vulnerability audit.
 
 The reusable CI graph also runs `just test-integration`, the explicit service-backed lane
 defined by `contracts/integration-testing/v1/contract.json`. It needs no repository secret: the
@@ -24,7 +26,7 @@ creating a tag, upload, release, or repository setting.
 
 A version-tag release publishes one multi-platform image index for `linux/amd64` and
 `linux/arm64`. Each platform builds on a native runner, which runs only `just setup` and `just
-prepare-runtime-wheel` before the image build, so the Dockerfile must not copy anything that
+prepare-runtime-wheel` before the image build (`just setup` also fetches the pinned publication-hygiene script), so the Dockerfile must not copy anything that
 `just release-dry-run` produces. Deployments pin the index digest, so each host pulls its native
 image.
 
