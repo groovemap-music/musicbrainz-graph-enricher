@@ -3,6 +3,21 @@
 All notable changes to this repository will be recorded here by Commitizen from
 Conventional Commits.
 
+## v0.6.1 (2026-12-07)
+
+### Release notes
+
+This patch release fixes a shutdown crash. A SIGTERM that arrived during a stdout write could raise `reentrant call inside <stdout>` instead of exiting gracefully. The signal handler now only records the request, and the service logs the receipt from normal code. No schema or configuration change.
+
+Locked dependency updates ship with this release: commitizen 4.20.1 and filelock 4.3.0. The declared dependencies in `pyproject.toml` are unchanged.
+
+This release publishes one multi-platform image index for `linux/amd64` and `linux/arm64`, and the release attests that index. Operators should pin the index digest, not a per-platform digest, so each host pulls its native image.
+
+### Fix
+
+- **hygiene**: cache the pinned script per clone so new worktrees find it
+- **service**: keep the shutdown signal handler free of I/O
+
 ## v0.6.0 (2026-12-01)
 
 ### Release notes
