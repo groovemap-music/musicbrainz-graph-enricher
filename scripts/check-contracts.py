@@ -34,7 +34,12 @@ assert compatibility["contract"] == "groovemap.persistence"
 assert compatibility["version"] == 1
 assert compatibility["application_runtime"]["tested_version"] == "0.1.0"
 runtime_source = pyproject["tool"]["uv"]["sources"]["groovemap-runtime"]
-assert runtime_source["rev"] == compatibility["application_runtime"]["tested_commit"]
+consumer_runtime = json.loads((ROOT / "contracts/persistence/v1/consumer-runtime.json").read_text())
+assert consumer_runtime["consumer"] == "musicbrainz-graph-enricher"
+assert consumer_runtime["producer_compatibility_sha256"] == persistence_source["contract_sha256"]
+assert consumer_runtime["application_runtime"]["package"] == "groovemap-runtime"
+assert consumer_runtime["application_runtime"]["tested_version"] == compatibility["application_runtime"]["tested_version"]
+assert runtime_source["rev"] == consumer_runtime["application_runtime"]["tested_commit"]
 assert integration["contract"] == "groovemap.musicbrainz-graph-enricher.integration-testing"
 assert integration["version"] == 1
 assert integration["database"]["engine"] == "neo4j"
