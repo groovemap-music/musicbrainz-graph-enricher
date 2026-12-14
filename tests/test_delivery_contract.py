@@ -11,8 +11,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from common import DEFAULT_MAX_REQUEUES, MIN_PACED_WAIT_S, DeliveryResult, OutageBackoff, Settlement
 from common.outage_backoff import DEFAULT_INITIAL_DELAY
+from meteorjson import dumps
 from neo4j.exceptions import ServiceUnavailable
-from orjson import dumps
 
 import brainzgraphinator.brainzgraphinator as service
 from tests.neo4j_doubles import neo4j_transaction
