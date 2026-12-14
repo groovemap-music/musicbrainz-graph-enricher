@@ -13,6 +13,10 @@ counted as `entities_skipped_no_discogs_match`; it does not create a new node.
 | `Master` | `discogs_master_id` | `mbid`, `mb_type`, `mb_secondary_types`, `mb_first_release_date`, `mb_disambiguation`, `mb_updated_at` |
 | `Release` | `discogs_release_id` | `mbid`, `mb_barcode`, `mb_status`, `mb_release_group_mbid`, `mb_country`, `mb_release_events`, `mb_updated_at`, `mb_media_families`, `mb_medium_count` |
 
+Every enriched node also carries `mb_hash` (see [replays](#replays-of-unchanged-data)) and
+`mb_dump_version` (see [dump versions and withdrawal](#dump-versions-and-withdrawal)); artists
+also carry `mb_relations_hash`.
+
 Discogs identifiers are converted to strings before matching because GrooveMap graph nodes use
 string `id` properties.
 
@@ -32,8 +36,10 @@ Artist events may create these canonical edges:
 | artist rename | `RENAMED_TO` |
 
 Both endpoints must resolve to existing `Artist` nodes. Edges are merged idempotently and carry
-`source: 'musicbrainz'`. Backward MusicBrainz relations swap their endpoints before creation so
-the stored edge follows the canonical direction.
+`source: 'musicbrainz'` and `mb_dump_version`, the newest dump that asserted them. An edge this
+service created also carries `mb_created: true`; one it merged onto (a Discogs `MEMBER_OF`, which
+the Discogs enricher writes without properties) does not. Backward MusicBrainz relations swap
+their endpoints before creation so the stored edge follows the canonical direction.
 
 ```mermaid
 flowchart TD
@@ -95,7 +101,8 @@ Every enrichment SET is gated on `mb_hash`, a versioned SHA-256 of exactly what 
 projects: the node properties, the supported relations (artists) and the canonical media block
 (releases). When the stored digest matches, the statement writes nothing, and neither the
 relationship nor the media statements run. A requeued or re-run message therefore costs a
-read, not a write. `replays_skipped_unchanged` counts these matches.
+read, not a write. The one exception is an unchanged record from a newer dump, which still raises
+the node's `mb_dump_version` (and, on the batched path, its relationships'). `replays_skipped_unchanged` counts these matches.
 
 `mb_updated_at` is stamped only when the node is written, so it records when the MusicBrainz data
 last changed in the graph. The events carry no source timestamp, so the change time is the best
@@ -110,13 +117,65 @@ every node once on its next event.
   leaves the digest unset, so each replay retries it until the target appears; the node's own
   `mb_hash` never gates it. The per-message path (`NEO4J_BATCH_MODE=false`, and the replay of a
   failed batch) does not gate relationships at all, because its MERGEs are idempotent.
-- **Duplicates in one batch collapse to the last record.** Two events for the same Discogs id in
-  one flush leave the node exactly as sequential delivery would: the later event wins, and the
-  earlier one does not project its relations or media.
+- **Duplicates in one batch collapse to the newest record.** Two events for the same Discogs id in
+  one flush leave the node as in-order delivery would: the one from the newer dump wins and, from
+  the same dump, the later one. The other does not project its relations or media.
 - **Forcing a reprojection.** `MB_REPLAY_GATE=false` (read at startup) disables both gates, so every
   event rewrites its node and re-projects its relationships and media. Use it after repairing the
   graph by hand; remove it afterwards. Bumping `HASH_VERSION` does the same once, for a change in
   the projection itself.
+
+## Dump versions and withdrawal
+
+Every record message carries the `dump_version` of the MusicBrainz dump it came from, and the
+stream's `extraction_complete` carries the same value as `version`. Only versions shaped
+`YYYYMMDD` or `YYYYMMDD-HHMMSS` count, compared as strings, which for those shapes is dump order:
+the same rule as `musicbrainz-sql-loader`'s ordering guard.
+
+**Stamping.** Every node this service enriches, and every artist relationship it asserts, stores
+the newest dump that asserted it as `mb_dump_version`. The stamp is written even when the
+payload-hash gate skips the enrichment, and even when the relations digest skips the relationship
+MERGEs, because an unchanged record is still present in the new dump. A replay of the same dump
+still writes nothing.
+
+**Ordering.** A record from a dump older than the node's stamp writes nothing: not the node, its
+stamp, its relationships or its media. It is acknowledged and counted as `records_skipped_older`.
+A record with no usable version never replaces a stamped node; a node with no stamp takes any
+record. A dead letter replayed after a newer dump has loaded therefore cannot bring back what that
+dump dropped.
+
+**Withdrawal.** When a stream's `extraction_complete` arrives, the service first waits for every
+delivery of that stream that arrived before it to settle, then withdraws what the dump no longer
+asserts:
+
+| Stale (stamp older than the dump) | What happens |
+| --- | --- |
+| `Artist`, `Label`, `Master` or `Release` node | `mbid` and every `mb_*` property this service writes are removed. Discogs properties stay. |
+| `Release` node | Also loses its musicbrainz-sourced `ISSUED_ON` edges, and any `Medium` they leave orphaned (see [media outputs](#media-outputs)). |
+| Artist relationship it created | Deleted. Only the `artists` stream sweeps relationships. |
+| `MEMBER_OF` it did not create, or cannot tell it created | Loses `source` and `mb_dump_version` and stays, as Discogs may assert it. |
+
+So a MusicBrainz entity that is deleted, or whose Discogs link is removed or re-pointed, leaves no
+`mbid` behind on the old node, and a relation an editor removes is removed from the graph. A record
+requeued behind the signal is swept and then written back when it is redelivered.
+
+The sweep runs in chunks of 1000. Each chunk write-locks its candidates and re-reads their stamps
+before changing anything, so a concurrent write that stamps a candidate keeps it. A failure
+requeues the signal and the sweep runs again; it is idempotent. A signal whose `version` is not a
+dump version is acknowledged without a sweep. `entities_withdrawn` and `relationships_withdrawn`
+count what it removed.
+
+**Data written before stamping.** A node or edge with no stamp predates this behaviour. It is
+withdrawn only once a node of the same stream carries a stamp older than the completed dump, which
+proves an earlier dump was already stamped throughout, so every current record of this one stamped
+its data. Without that proof, the first sweep after a deploy in the middle of a dump would withdraw
+everything the dump enriched before the deploy.
+
+**Known limit.** The Discogs enricher merges `MEMBER_OF` without matching on provenance, so when
+MusicBrainz created a membership first, Discogs reuses that edge instead of writing its own. If
+MusicBrainz later withdraws it, the edge is deleted until the Discogs enricher writes the
+membership again. A `MEMBER_OF` written before `mb_created` existed is treated as shared, so it
+loses only the MusicBrainz claim when withdrawn.
 
 ## Country and release events
 
@@ -177,7 +236,9 @@ properties and edges are authoritative in
 ## Health counters
 
 The health response exposes `entities_enriched`, `entities_skipped_no_discogs_match`,
-`relationships_created`, `relationships_updated`, and `relationships_skipped_missing_side`.
+`relationships_created`, `relationships_updated`, `relationships_skipped_missing_side`,
+`replays_skipped_unchanged`, `records_skipped_older`, `entities_withdrawn`, and
+`relationships_withdrawn`.
 The service merges counters into health state after a successful Neo4j transaction and before
 acknowledging the delivery. If that acknowledgement fails, the generic error path may requeue an
 already committed delivery and a later retry may increment its counters again. These values are

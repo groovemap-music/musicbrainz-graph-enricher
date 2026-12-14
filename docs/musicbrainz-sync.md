@@ -66,7 +66,11 @@ belong to [`database-schema`](https://github.com/groovemap-music/database-schema
 
 `file_complete` and `extraction_complete` are terminal control events for one entity stream.
 They update completion state, acknowledge the event, and may schedule consumer cancellation.
-They do not perform graph cleanup. Details are in [completion signals](file-completion-tracking.md).
+Before that, `extraction_complete` withdraws from the graph what its dump no longer asserts:
+MusicBrainz properties on nodes it no longer links, and relationships it no longer has. Records are
+stamped with their `dump_version` for this, and a record older than the data it would overwrite is
+skipped. See [dump versions and withdrawal](graph-enrichment.md#dump-versions-and-withdrawal)
+and [completion signals](file-completion-tracking.md).
 
 ## Observability
 
