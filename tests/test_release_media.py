@@ -9,7 +9,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from aio_pika.abc import AbstractIncomingMessage
-from orjson import dumps
+from meteorjson import dumps
 
 import brainzgraphinator.brainzgraphinator as bgmod
 from brainzgraphinator import _projections

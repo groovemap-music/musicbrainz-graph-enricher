@@ -36,8 +36,8 @@ from common import (
 )
 from common.runtime_metrics import SECONDS_DURATION_BUCKETS
 from common.telemetry import get_meter, provider_generation
+from meteorjson import loads
 from neo4j.exceptions import ServiceUnavailable, SessionExpired
-from orjson import loads
 
 from brainzgraphinator import _projections
 from brainzgraphinator._queue_lifecycle import declare_stream_queue

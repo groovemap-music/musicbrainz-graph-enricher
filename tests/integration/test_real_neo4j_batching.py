@@ -15,8 +15,8 @@ from unittest.mock import patch
 import pytest
 import pytest_asyncio
 from common import DeliveryResult, OutageBackoff, Settlement
+from meteorjson import dumps
 from neo4j import AsyncDriver, AsyncGraphDatabase
-from orjson import dumps
 
 import brainzgraphinator.brainzgraphinator as service
 
