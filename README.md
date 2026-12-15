@@ -58,10 +58,16 @@ for the exact outputs.
 
 ## Processing and shutdown
 
-Each data delivery is written in its own Neo4j transaction. RabbitMQ prefetch is 200 per
-consumer, so the four entity consumers can hold up to 800 unacknowledged deliveries on their
-shared channel. The legacy `NEO4J_BATCH_*` variables are still read for environment
-compatibility but do not alter the current per-delivery transaction model.
+RabbitMQ prefetch is 200 per consumer, so the four entity consumers can hold up to 800
+unacknowledged deliveries on their shared channel. Concurrent deliveries of one entity type are
+written together: they share one `UNWIND` Neo4j transaction, which is flushed when
+`NEO4J_BATCH_SIZE` records (default 100) are waiting or when `NEO4J_BATCH_LINGER` seconds
+(default 0.05) pass without another record of that type arriving. Each delivery is still
+acknowledged only after the transaction holding its record commits, and is settled from its own
+record's result. A transient Neo4j failure fails every delivery in the batch, and each is requeued.
+Any other batch failure rewrites the batch's records one transaction each, so a poison record
+fails only its own delivery. `NEO4J_BATCH_MODE=false` turns batching off and writes each delivery
+in its own transaction. See [record processing](docs/musicbrainz-sync.md#record-processing-and-throughput).
 
 `file_complete` and `extraction_complete` events mark an entity stream complete and schedule
 its consumer for cancellation. `extraction_complete` first withdraws the MusicBrainz properties
@@ -112,9 +118,15 @@ Operational tuning:
 | `LOG_FILE_MAX_BYTES` | `104857600` (100 MiB) | Size cap for the log file before it rotates; read by the pinned `groovemap-runtime` at handler-construction time |
 | `LOG_FILE_BACKUP_COUNT` | `5` | Number of rotated log backups retained alongside the active file |
 
-The compatibility-only `NEO4J_BATCH_MODE`, `NEO4J_BATCH_SIZE`, and
-`NEO4J_BATCH_FLUSH_INTERVAL` settings are read with defaults of `true`, `100`, and `5.0`.
-They do not enable batching or change transaction size or timing.
+Write batching and replays (all read once at startup):
+
+| Variable | Default | Purpose |
+| --- | ---: | --- |
+| `NEO4J_BATCH_MODE` | `true` | Batch concurrent deliveries of one entity type into a shared `UNWIND` transaction. Any value other than `true` (case-insensitive) writes each delivery in its own transaction |
+| `NEO4J_BATCH_SIZE` | `100` | Most records in one transaction; a full batch flushes at once. Values below `1` are treated as `1` |
+| `NEO4J_BATCH_LINGER` | `0.05` | Seconds a batch waits for another record before it flushes. The wait restarts on each arrival, so a lone delivery is delayed by at most this long |
+| `NEO4J_SERIALIZE_FLUSHES` | `false` | `true` lets only one batch per entity type commit at a time (see [media lock contention](docs/media-family-contention.md)); batches keep filling meanwhile |
+| `MB_REPLAY_GATE` | `true` | `false` turns off the payload-hash replay gate so every event rewrites its node and re-projects its relationships and media; see [replays](docs/graph-enrichment.md#replays-of-unchanged-data) |
 
 Other settings:
 
@@ -165,8 +177,10 @@ metrics conventions (`source=musicbrainz`, `store=neo4j`):
 
 `outcome=skipped` is the common case here: a record with no resolved Discogs id is
 deliberately left unenriched rather than treated as an error (see [Data flow](#data-flow)).
-Each delivery writes exactly one record, so every flush reports `groovemap.pipeline.batch.size`
-of `1`.
+`groovemap.pipeline.batch.size` records the number of records each flush wrote, up to
+`NEO4J_BATCH_SIZE`; it is always `1` with `NEO4J_BATCH_MODE=false`. A batch that fails for a
+non-transient reason is recorded as one `failed` flush, and the one-record rewrites that follow
+it are not counted as flushes.
 
 The runtime wrappers add `db.client.operation.duration`,
 `groovemap.pipeline.reconnects`, process metrics, and
@@ -193,9 +207,9 @@ readable `traceparent` starts a new trace rather than failing.
 `common.run_delivery` is the sole terminal ACK/NACK authority. The service keeps its
 MusicBrainz-specific validation, failure classifier, counters, and consumer-span observer local;
 fixes to settlement ordering, cancellation, or exactly-once behavior belong in
-`common.delivery` so every direct consumer receives the same repair. Each delivery writes
-exactly one record, so a flush links exactly one member message span; `common.flush_span` caps
-the links at 64 for batching consumers. A failure sets span status `ERROR` with `error.type`
+`common.delivery` so every direct consumer receives the same repair. A flush span links the
+message span of each delivery in its batch; `common.flush_span` caps the links at 64, so a
+batch larger than that links only its first 64 members. A failure sets span status `ERROR` with `error.type`
 only: never a message, a stack trace, or a span event carrying a payload. Call counts and
 durations per span name are derived by the collector's `spanmetrics` connector, never emitted
 here.

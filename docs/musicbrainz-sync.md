@@ -48,14 +48,34 @@ existing queues unconsumed.
 
 Data records must have a non-empty `id`. The entity-specific processor matches the relevant
 Discogs identifier to an existing graph node, writes MusicBrainz properties, and acknowledges the
-delivery after the Neo4j transaction succeeds. Artist relations are written only when both graph
-endpoints exist. See [graph enrichment](graph-enrichment.md) for the property and edge mapping.
+delivery after the Neo4j transaction holding its record commits. Artist relations are written only
+when both graph endpoints exist. See [graph enrichment](graph-enrichment.md) for the property and
+edge mapping.
 
 The shared channel uses a prefetch count of 200 per consumer: each stream can have up to 200
 unacknowledged deliveries, for a theoretical maximum of 800 across all four consumers.
-Processing is concurrent, but each data delivery uses an independent Neo4j transaction; the
-service does not aggregate records into a shared transaction batch. The retained
-`NEO4J_BATCH_*` environment variables do not change this behavior.
+Processing is concurrent, and concurrent deliveries of one entity type are aggregated into a
+shared `UNWIND` transaction:
+
+- **Flush.** A batch is written when `NEO4J_BATCH_SIZE` records (default `100`; values below `1`
+  count as `1`) are waiting, or when `NEO4J_BATCH_LINGER` seconds (default `0.05`) pass without
+  another record of that type arriving. The wait restarts on each arrival, so a steady stream fills
+  whole batches and a lone delivery waits at most `NEO4J_BATCH_LINGER`. Each entity type batches
+  separately, and several of its batches can commit at once unless `NEO4J_SERIALIZE_FLUSHES=true`
+  (see [media lock contention](media-family-contention.md)).
+- **Settlement.** Every delivery keeps its own broker message and is settled from its own record's
+  result: acknowledged once the batch commits, counted `processed` or `skipped` by whether that
+  record enriched a node.
+- **Failure.** A transient Neo4j failure (`ServiceUnavailable`, `SessionExpired`,
+  `DatabaseUnavailableError`) fails every delivery in the batch, and each one is requeued after the
+  outage backoff. Any other batch failure is logged once and the batch's records are rewritten one
+  transaction each, so a poison record fails only its own delivery. See
+  [failure handling](database-resilience.md).
+- **Opt-out.** `NEO4J_BATCH_MODE=false` (any value other than `true`) writes each delivery in its
+  own transaction. That path does not use the relationship replay gate; see
+  [replays](graph-enrichment.md#relationships-duplicates-and-the-override).
+
+These settings are read once at startup.
 
 Measure throughput from the service's pipeline and Neo4j client metrics. Database sizing,
 collector storage, and whole-stack performance testing belong to
