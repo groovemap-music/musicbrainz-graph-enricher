@@ -8,7 +8,7 @@ import re
 from datetime import UTC, datetime
 from typing import Any, NamedTuple, Protocol
 
-import meteorjson as orjson
+import meteorjson
 from common.media import families_of, map_musicbrainz_release, medium_label
 
 
@@ -298,7 +298,7 @@ RELEASE_GROUP_FIELDS = [(key, key) for key in ("mbid", "mb_type", "mb_secondary_
 
 def payload_hash(*parts: Any) -> str:
     """Return a versioned, order-independent digest of the projected payload."""
-    digest = hashlib.sha256(orjson.dumps(parts, option=orjson.OPT_SORT_KEYS, default=str)).hexdigest()
+    digest = hashlib.sha256(meteorjson.dumps(parts, option=meteorjson.OPT_SORT_KEYS, default=str)).hexdigest()
     return f"{HASH_VERSION}:{digest}"
 
 
