@@ -147,21 +147,121 @@ async def test_a_removed_relation_is_deleted_and_an_unchanged_one_kept(neo4j_dri
     await complete(neo4j_driver, "artists", version)
 
     assert await edges(neo4j_driver) == {
-        ("1", "TAUGHT", "2"): {"source": "musicbrainz", "mb_created": True, "mb_dump_version": version},
+        ("1", "TAUGHT", "2"): {"source": "musicbrainz", "mb_created": True, "mb_dump_version": version, "mb_owners": ["1"]},
     }
 
 
+MEMBER = {"type": "member of band", "target_discogs_artist_id": "2"}
+# What the Discogs enricher writes and re-asserts: a MEMBER_OF MERGE with no `source` in the
+# pattern, which removes `mb_created` from every edge it matches (discogs-graph-enricher q4v3).
+DISCOGS_MEMBERSHIP = "MATCH (a:Artist {id: '1'}), (b:Artist {id: '2'}) MERGE (a)-[r:MEMBER_OF]->(b) REMOVE r.mb_created"
+
+
+async def memberships(driver: AsyncDriver) -> list[dict[str, Any]]:
+    """Every MEMBER_OF from 1 to 2, parallel edges included, Discogs' (no `source`) first."""
+    rows = await run(driver, "MATCH (:Artist {id: '1'})-[r:MEMBER_OF]->(:Artist {id: '2'}) RETURN properties(r) AS p")
+    return sorted((row["p"] for row in rows), key=lambda props: "source" in props)
+
+
 @pytest.mark.asyncio
-async def test_a_discogs_membership_only_loses_the_musicbrainz_claim(neo4j_driver: AsyncDriver, batched: bool) -> None:
+async def test_a_discogs_membership_is_never_taken_over(neo4j_driver: AsyncDriver, batched: bool) -> None:
+    # Evidence (F4): with a Discogs edge in place, the MusicBrainz event updated it (created 0,
+    # updated 1) and relabelled it `source: 'musicbrainz'`.
     await run(neo4j_driver, "MATCH (a:Artist {id: '1'}), (b:Artist {id: '2'}) CREATE (a)-[:MEMBER_OF]->(b)")  # Discogs' own edge
-    member = {"type": "member of band", "target_discogs_artist_id": "2"}
-    await deliver(neo4j_driver, batched, "artists", artist("mbid-A", "1", OLD, relations=[member]))
-    assert await edges(neo4j_driver) == {("1", "MEMBER_OF", "2"): {"source": "musicbrainz", "mb_dump_version": OLD}}
+    created = service.enrichment_stats["relationships_created"]
+    updated = service.enrichment_stats["relationships_updated"]
+
+    await deliver(neo4j_driver, batched, "artists", artist("mbid-A", "1", OLD, relations=[MEMBER]))
+
+    assert await memberships(neo4j_driver) == [
+        {},
+        {"source": "musicbrainz", "mb_created": True, "mb_dump_version": OLD, "mb_owners": ["1"]},
+    ]
+    assert service.enrichment_stats["relationships_created"] == created + 1
+    assert service.enrichment_stats["relationships_updated"] == updated
+
+    # MusicBrainz withdraws the membership: its own edge goes, Discogs' is untouched.
+    await deliver(neo4j_driver, batched, "artists", artist("mbid-A", "1", NEW))
+    await complete(neo4j_driver, "artists", NEW)
+
+    assert await memberships(neo4j_driver) == [{}]
+
+
+@pytest.mark.asyncio
+async def test_a_membership_discogs_took_over_only_loses_the_musicbrainz_claim(neo4j_driver: AsyncDriver, batched: bool) -> None:
+    await deliver(neo4j_driver, batched, "artists", artist("mbid-A", "1", OLD, relations=[MEMBER]))
+    await run(neo4j_driver, DISCOGS_MEMBERSHIP)  # Discogs' MERGE matches the MusicBrainz edge
+    assert await memberships(neo4j_driver) == [{"source": "musicbrainz", "mb_dump_version": OLD, "mb_owners": ["1"]}]
 
     await deliver(neo4j_driver, batched, "artists", artist("mbid-A", "1", NEW))
     await complete(neo4j_driver, "artists", NEW)
 
-    assert await edges(neo4j_driver) == {("1", "MEMBER_OF", "2"): {}}
+    assert await memberships(neo4j_driver) == [{}]
+
+
+@pytest.mark.asyncio
+async def test_a_musicbrainz_membership_beside_a_discogs_one_is_deleted_whatever_its_mark(neo4j_driver: AsyncDriver, batched: bool) -> None:
+    await run(neo4j_driver, DISCOGS_MEMBERSHIP)
+    await deliver(neo4j_driver, batched, "artists", artist("mbid-A", "1", OLD, relations=[MEMBER]))
+    await run(neo4j_driver, DISCOGS_MEMBERSHIP)  # a Discogs re-import matches both edges and strips the mark
+    assert await memberships(neo4j_driver) == [{}, {"source": "musicbrainz", "mb_dump_version": OLD, "mb_owners": ["1"]}]
+
+    await deliver(neo4j_driver, batched, "artists", artist("mbid-A", "1", NEW))
+    await complete(neo4j_driver, "artists", NEW)
+
+    # Not two plain edges: Discogs' own edge already holds its assertion.
+    assert await memberships(neo4j_driver) == [{}]
+
+
+async def split(driver: AsyncDriver) -> int:
+    with patch.object(service, "graph", driver):
+        return await service.split_shared_memberships()
+
+
+@pytest.mark.asyncio
+async def test_the_startup_split_gives_a_taken_over_discogs_membership_back(neo4j_driver: AsyncDriver) -> None:
+    # A Discogs membership the old MERGE took over, as the evidence left it.
+    await run(
+        neo4j_driver,
+        "MATCH (a:Artist {id: '1'}), (b:Artist {id: '2'}) "
+        "CREATE (a)-[:MEMBER_OF {source: 'musicbrainz', mb_dump_version: $version, mb_owners: ['1']}]->(b)",
+        version=OLD,
+    )
+    await run(
+        neo4j_driver,
+        "MATCH (a:Artist {id: '1'}), (b:Artist {id: '2'}) CREATE (a)-[:TAUGHT {source: 'musicbrainz', mb_dump_version: $version}]->(b)",
+        version=OLD,
+    )
+
+    assert await split(neo4j_driver) == 1
+
+    expected = [{}, {"source": "musicbrainz", "mb_created": True, "mb_dump_version": OLD, "mb_owners": ["1"]}]
+    assert await memberships(neo4j_driver) == expected
+    assert await run(neo4j_driver, "MATCH ()-[r:TAUGHT]->() RETURN properties(r) AS p") == [{"p": {"source": "musicbrainz", "mb_dump_version": OLD}}]
+    assert await split(neo4j_driver) == 0  # idempotent
+    assert await memberships(neo4j_driver) == expected
+
+    # From here on the two catalogs' assertions are separate edges.
+    await deliver(neo4j_driver, True, "artists", artist("mbid-A", "1", NEW, relations=[MEMBER]))
+    assert await memberships(neo4j_driver) == [{}, {**expected[1], "mb_dump_version": NEW}]
+    await deliver(neo4j_driver, True, "artists", artist("mbid-A", "1", NEWER))
+    await complete(neo4j_driver, "artists", NEWER)
+    assert await memberships(neo4j_driver) == [{}]
+
+
+@pytest.mark.asyncio
+async def test_the_startup_split_runs_in_chunks(neo4j_driver: AsyncDriver) -> None:
+    await run(
+        neo4j_driver,
+        "UNWIND range(1, 5) AS i CREATE (a:Artist {id: 'm' + i})-[:MEMBER_OF {source: 'musicbrainz', mb_dump_version: $version}]->(:Artist {id: 'g' + i})",
+        version=OLD,
+    )
+
+    with patch.object(service._projections, "WITHDRAWAL_CHUNK", 2):
+        assert await split(neo4j_driver) == 5
+
+    rows = await run(neo4j_driver, "MATCH ()-[r:MEMBER_OF]->() RETURN r.source AS source, r.mb_created AS created, count(*) AS n ORDER BY source")
+    assert rows == [{"source": "musicbrainz", "created": True, "n": 5}, {"source": None, "created": None, "n": 5}]
 
 
 @pytest.mark.asyncio

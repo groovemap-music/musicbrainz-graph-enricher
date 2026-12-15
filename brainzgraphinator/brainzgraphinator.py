@@ -812,6 +812,19 @@ async def _sweep_in_chunks(step: Any) -> tuple[int, int, int]:
             return totals[0], totals[1], totals[2]
 
 
+async def split_shared_memberships() -> int:
+    """Split every membership MusicBrainz and Discogs hold in one edge; return how many were split.
+
+    Run at startup, before any consumer: it converts the edges written before `source` was part of
+    the relationship MERGE pattern (see `_projections.split_shared_memberships`), and is a no-op
+    once they are converted.
+    """
+    split, _, _ = await _sweep_in_chunks(_projections.split_shared_memberships)
+    if split:
+        logger.info("🔀 Split memberships shared with Discogs into one edge per catalog", relationships_split=split)
+    return split
+
+
 async def sweep_withdrawn(data_type: str, version: Any) -> None:
     """Withdraw the MusicBrainz data the completed dump `version` no longer asserts for this stream.
 
@@ -1515,6 +1528,14 @@ async def main() -> int:
             logger.info("✅ Neo4j connectivity verified (async)")
     except Exception as e:
         logger.error("❌ Failed to connect to Neo4j", error=str(e))
+        shutdown_telemetry()
+        return EXIT_STARTUP_FAILED
+
+    # Before any consumer starts, so no write of this process sees a shared membership.
+    try:
+        await split_shared_memberships()
+    except Exception as e:
+        logger.error("❌ Failed to split memberships shared with Discogs", error=str(e))
         shutdown_telemetry()
         return EXIT_STARTUP_FAILED
 
