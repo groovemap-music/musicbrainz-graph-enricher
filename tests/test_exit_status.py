@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 import brainzgraphinator.brainzgraphinator as service
-from tests.neo4j_doubles import neo4j_driver, neo4j_session
+from tests.neo4j_doubles import neo4j_driver, neo4j_session, neo4j_transaction
 
 
 if TYPE_CHECKING:
@@ -71,7 +71,7 @@ def test_neo4j_unreachable_exits_1(monkeypatch: pytest.MonkeyPatch, startup_harn
 
 
 def _healthy_config_and_neo4j() -> tuple[MagicMock, Any]:
-    return MagicMock(), neo4j_driver(session=neo4j_session(health_record={"test": 1}))
+    return MagicMock(), neo4j_driver(session=neo4j_session(health_record={"test": 1}, transaction=neo4j_transaction()))
 
 
 def test_amqp_retries_exhausted_exits_1(startup_harness: MagicMock) -> None:

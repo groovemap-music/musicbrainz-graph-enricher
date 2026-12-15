@@ -38,15 +38,45 @@ Artist events may create these canonical edges:
 | subgroup | `SUBGROUP_OF` |
 | artist rename | `RENAMED_TO` |
 
-Both endpoints must resolve to existing `Artist` nodes. Edges are merged idempotently and carry
-`source: 'musicbrainz'`, `mb_dump_version`, the newest dump that asserted them, and `mb_owners`,
-the Discogs ids of the artists whose records asserted them in that dump (a relation usually
-appears on both its artists' records). An edge this service created also carries
-`mb_created: true`; one it merged onto (a Discogs `MEMBER_OF`, which the Discogs enricher writes
-without properties) does not. Backward MusicBrainz relations swap their endpoints before creation
+Both endpoints must resolve to existing `Artist` nodes. Edges are merged idempotently on
+`source: 'musicbrainz'`, which is part of the MERGE pattern, as it is for media edges. They carry
+`mb_created: true`, `mb_dump_version`, the newest dump that asserted them, and `mb_owners`, the
+Discogs ids of the artists whose records asserted them in that dump (a relation usually appears on
+both its artists' records). Backward MusicBrainz relations swap their endpoints before creation
 so the stored edge follows the canonical direction. A relation whose target resolves to the
 artist's own Discogs id (two MusicBrainz entities on one Discogs id, related to each other) would
 be a self-loop: it is skipped and counted as `relationships_skipped_self_reference`.
+
+### Memberships Discogs also asserts
+
+The Discogs enricher writes `MEMBER_OF` too, with no `source` and no other property. Because the
+MERGE pattern carries `source`, a Discogs membership is never matched, updated, or deleted here:
+a membership both catalogs assert is two edges between the same artists, one per catalog, and
+traversals that ignore provenance (shortest paths, Explore) see the same `MEMBER_OF` type either
+way.
+
+The Discogs MERGE does not match on provenance, so the two enrichers keep one set of rules
+between them:
+
+| Graph state | Means | When MusicBrainz withdraws it |
+| --- | --- | --- |
+| A `source: 'musicbrainz'` edge with `mb_created`, no Discogs edge beside it | Only MusicBrainz asserts it | Deleted |
+| A `source: 'musicbrainz'` edge beside a Discogs edge (no `source`) | Each catalog asserts it on its own edge | The MusicBrainz edge is deleted, whether or not it still has `mb_created` |
+| One `source: 'musicbrainz'` edge without `mb_created` | Discogs reached it through its own MERGE when MusicBrainz created it first, so it holds both assertions | Loses `source`, `mb_dump_version` and `mb_owners` and stays, as Discogs' |
+
+The Discogs enricher removes `mb_created` from every edge its MERGE matches, and sets it on a
+`source: 'musicbrainz'` edge when Discogs drops the membership, handing it back to this service; it
+never deletes an edge that carries `source: 'musicbrainz'`.
+
+**Startup split.** Before this rule, the MERGE set `source` after matching, so a MusicBrainz
+membership took over the Discogs edge and relabelled it. At startup, before any consumer starts,
+the service splits every edge in the last row's state: the edge loses its MusicBrainz properties
+and goes back to Discogs, and a new `source: 'musicbrainz'`, `mb_created` edge beside it takes
+over its stamp and owners. It runs in chunks of 1000, locks and re-reads each candidate as the
+withdrawal sweep does, and logs `relationships_split`; once every edge is split it finds nothing.
+A failure stops startup. The split cannot tell an edge Discogs took over, or one it had before,
+from a membership only MusicBrainz asserted before `mb_created` existed: such a membership also
+leaves a plain edge, which withdrawing it always did.
 
 ```mermaid
 flowchart TD
@@ -147,8 +177,9 @@ of them**, whatever the order and batching:
   `mb_ambiguous_mbids`, the sorted MBIDs that claimed it.
 - An artist's relationships that only its own records asserted in that dump are retracted: each
   edge drops the artist from `mb_owners`, and an edge left with no owner is deleted (or, for a
-  `MEMBER_OF` this service did not create, loses only its MusicBrainz claim), exactly as the
-  withdrawal sweep would treat it. An edge another artist's record also asserted stays.
+  `MEMBER_OF` that holds Discogs' assertion too, loses only its MusicBrainz claim), exactly as the
+  withdrawal sweep would treat it (see
+  [memberships Discogs also asserts](#memberships-discogs-also-asserts)). An edge another artist's record also asserted stays.
 - Every record of that dump for the node is refused, counted as
   `entities_skipped_ambiguous_match`, and logged at warning level with all the MBIDs the first
   time each one is seen; a replay of the same dump writes nothing.
@@ -191,7 +222,7 @@ asserts:
 | `Artist`, `Label`, `Master` or `Release` node | `mbid` and every `mb_*` property this service writes (`mb_ambiguous_mbids` too) are removed. Discogs properties stay. |
 | `Release` node | Also loses its musicbrainz-sourced `ISSUED_ON` edges, and any `Medium` they leave orphaned (see [media outputs](#media-outputs)). |
 | Artist relationship it created | Deleted. Only the `artists` stream sweeps relationships. |
-| `MEMBER_OF` it did not create, or cannot tell it created | Loses `source`, `mb_dump_version` and `mb_owners` and stays, as Discogs may assert it. |
+| `MEMBER_OF` that holds Discogs' assertion too | Loses `source`, `mb_dump_version` and `mb_owners` and stays, as Discogs' (see [memberships Discogs also asserts](#memberships-discogs-also-asserts)). |
 
 So a MusicBrainz entity that is deleted, or whose Discogs link is removed or re-pointed, leaves no
 `mbid` behind on the old node, and a relation an editor removes is removed from the graph. A record
@@ -210,10 +241,10 @@ its data. Without that proof, the first sweep after a deploy in the middle of a 
 everything the dump enriched before the deploy.
 
 **Known limit.** The Discogs enricher merges `MEMBER_OF` without matching on provenance, so when
-MusicBrainz created a membership first, Discogs reuses that edge instead of writing its own. If
-MusicBrainz later withdraws it, the edge is deleted until the Discogs enricher writes the
-membership again. A `MEMBER_OF` written before `mb_created` existed is treated as shared, so it
-loses only the MusicBrainz claim when withdrawn.
+MusicBrainz created a membership first, Discogs reuses that edge instead of writing its own, and
+the edge reads `source: 'musicbrainz'` while both catalogs assert it. The table under
+[memberships Discogs also asserts](#memberships-discogs-also-asserts) keeps such an edge when
+MusicBrainz withdraws it.
 
 ## Country and release events
 

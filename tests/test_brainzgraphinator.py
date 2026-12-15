@@ -431,7 +431,7 @@ class TestRelationshipEdges:
             await create_relationship_edges(mock_tx, 12345, relations)
             mock_tx.run.assert_called_once()
             cypher = mock_tx.run.call_args[0][0]
-            assert "MERGE (a)-[r:MEMBER_OF]->(b)" in cypher
+            assert "MERGE (a)-[r:MEMBER_OF {source: 'musicbrainz'}]->(b)" in cypher
             assert bgmod.enrichment_stats["relationships_created"] == 1
 
     @pytest.mark.asyncio
@@ -466,12 +466,12 @@ class TestRelationshipEdges:
 
     @pytest.mark.asyncio
     async def test_edge_has_source_musicbrainz(self, mock_tx: AsyncMock) -> None:
-        """Edge SET includes source: 'musicbrainz'."""
+        """The MERGE pattern carries source: 'musicbrainz', so it never matches another catalog's edge."""
         relations = [{"type": "founder", "target_discogs_artist_id": 67890}]
         with patch.dict(bgmod.enrichment_stats, CLEAN_STATS):
             await create_relationship_edges(mock_tx, 12345, relations)
             cypher = mock_tx.run.call_args[0][0]
-            assert "r.source = 'musicbrainz'" in cypher
+            assert "MERGE (a)-[r:FOUNDED {source: 'musicbrainz'}]->(b)" in cypher
 
     @pytest.mark.asyncio
     async def test_create_edge_missing_target_key(self, mock_tx: AsyncMock) -> None:
@@ -1812,7 +1812,7 @@ class TestMainAmqpRetryExhausted:
         mock_config.amqp_connection = "amqp://guest:guest@localhost/"
         mock_from_env.return_value = mock_config
 
-        mock_neo4j_instance = neo4j_driver(session=neo4j_session(health_record={"test": 1}))
+        mock_neo4j_instance = neo4j_driver(session=neo4j_session(health_record={"test": 1}, transaction=neo4j_transaction()))
         mock_neo4j_class.return_value = mock_neo4j_instance
 
         # RabbitMQ constructor succeeds, but connect() always raises
@@ -1866,7 +1866,7 @@ class TestMainSuccessfulStartupAndShutdown:
         mock_from_env.return_value = mock_config
 
         # Setup Neo4j
-        mock_neo4j_instance = neo4j_driver(session=neo4j_session(health_record={"test": 1}))
+        mock_neo4j_instance = neo4j_driver(session=neo4j_session(health_record={"test": 1}, transaction=neo4j_transaction()))
         mock_neo4j_class.return_value = mock_neo4j_instance
 
         # Setup RabbitMQ
@@ -1983,7 +1983,7 @@ class TestMainAmqpConnectionNone:
         mock_config.amqp_connection = "amqp://guest:guest@localhost/"
         mock_from_env.return_value = mock_config
 
-        mock_neo4j_instance = neo4j_driver(session=neo4j_session(health_record={"test": 1}))
+        mock_neo4j_instance = neo4j_driver(session=neo4j_session(health_record={"test": 1}, transaction=neo4j_transaction()))
         mock_neo4j_class.return_value = mock_neo4j_instance
 
         # Make connect() set shutdown_requested so the while loop exits without connecting

@@ -143,7 +143,7 @@ async def test_a_per_message_write_carries_the_record_version() -> None:
 
     assert tx.calls[0][1]["mb_dump_version"] == "20261201"
     edge_query, edge_parameters = tx.calls[1]
-    assert "MERGE (a)-[r:TAUGHT]->(b) ON CREATE SET r.mb_created = true SET r.source = 'musicbrainz', r.mb_owners = CASE" in edge_query
+    assert "MERGE (a)-[r:TAUGHT {source: 'musicbrainz'}]->(b) ON CREATE SET r.mb_created = true SET r.mb_owners = CASE" in edge_query
     assert ", r.mb_dump_version = CASE" in edge_query
     assert edge_parameters["dump_version"] == "20261201"
     assert edge_parameters["owner"] == "1"
@@ -252,7 +252,7 @@ async def test_extraction_complete_withdraws_what_the_dump_no_longer_has() -> No
     for prop in ("mbid", "mb_type", "mb_hash", "mb_updated_at", "mb_dump_version", "mb_relations_hash"):
         assert f"n.{prop}" in removed[0]
     deleted = tx.queries("DELETE r RETURN count(*)")
-    assert any("MEMBER_OF" in query and "r.mb_created = true" in query for query in deleted)
+    assert any("MEMBER_OF" in query and "AND NOT (r.mb_created IS NULL AND NOT EXISTS" in query for query in deleted)
     # Every version the sweep compares against is the dump's, and nothing unstamped was swept
     # without proof that an earlier dump was stamped.
     assert {parameters.get("version") for query, parameters in tx.calls if "$version" in query} == {"20261201"}
@@ -372,12 +372,73 @@ async def test_relationship_withdrawal_spares_shared_edges_it_did_not_create(edg
 
     counts = await _projections.withdraw_stale_relationships(tx, edge_type, "20261201", unstamped=False)
 
+    unclaim_only = "(r.mb_created IS NULL AND NOT EXISTS { MATCH (s)-[twin]->(t) WHERE type(twin) = type(r) AND twin.source IS NULL })"
     deletes = tx.queries("DELETE r")
     assert len(deletes) == 1
-    assert ("r.mb_created = true" in deletes[0]) is shared
-    assert bool(tx.queries("REMOVE r.source, r.mb_dump_version")) is shared
+    # A shared edge is deleted when this service created it or Discogs holds its own edge beside it.
+    assert (f"AND NOT {unclaim_only} DELETE r" in deletes[0]) is shared
+    unclaims = tx.queries("REMOVE r.source, r.mb_dump_version, r.mb_owners")
+    assert [f"AND {unclaim_only} REMOVE" in query for query in unclaims] == ([True] if shared else [])
     assert counts == ((1, 1, 1) if shared else (1, 1, 0))
-    assert all("elementId(r) = id AND r.source = 'musicbrainz' AND r.mb_dump_version < $version" in query for query in tx.queries("UNWIND $ids"))
+    assert all(
+        f"MATCH (s)-[r:{edge_type}]->(t) WHERE elementId(r) = id AND r.source = 'musicbrainz' AND r.mb_dump_version < $version" in query
+        for query in tx.queries("UNWIND $ids")
+    )
+
+
+@pytest.mark.parametrize("edge_type", sorted(set(_projections.MB_RELATIONSHIP_MAP.values())))
+async def test_every_relationship_merge_matches_only_musicbrainz_edges(edge_type: str) -> None:
+    """`source` is in the MERGE pattern, so an edge another catalog wrote is never matched or relabelled."""
+    relation_type = next(name for name, mapped in _projections.MB_RELATIONSHIP_MAP.items() if mapped == edge_type)
+    relations = [("1", {"type": relation_type, "target_discogs_artist_id": "2"})]
+    single, batch = ScriptedTx(), ScriptedTx()
+
+    await _projections.create_relationship_edges(single, "1", [relations[0][1]], stats(), "20261201")
+    await _projections.create_relationship_edges_batch(batch, relations, stats(), {"1": "20261201"})
+
+    for tx in (single, batch):
+        (query,) = tx.queries("MERGE (a)")
+        assert f"MERGE (a)-[r:{edge_type} {{source: 'musicbrainz'}}]->(b) ON CREATE SET r.mb_created = true SET " in query
+        assert "r.source =" not in query  # never set after the match
+
+
+async def test_a_shared_membership_is_split_into_one_edge_per_catalog() -> None:
+    tx = ScriptedTx([("UNWIND $ids", [{"n": 2}]), ("MATCH (s:Artist)-[r:MEMBER_OF]->(t:Artist) WHERE", [{"id": "e1"}, {"id": "e2"}])])
+
+    assert await _projections.split_shared_memberships(tx, limit=5) == (2, 2)
+
+    lock, split = (query for query, _ in tx.calls)
+    shared = "r.source = 'musicbrainz' AND (r.mb_created IS NULL AND NOT EXISTS {"
+    assert shared in lock and "LIMIT $limit SET r._split_lock = true REMOVE r._split_lock" in lock
+    assert tx.calls[0][1] == {"limit": 5}
+    # Re-read under the lock, then Discogs keeps the edge and MusicBrainz gets its own.
+    assert shared in split and tx.calls[1][1] == {"ids": ["e1", "e2"]}
+    assert "CREATE (s)-[m:MEMBER_OF {source: 'musicbrainz', mb_created: true}]->(t) " in split
+    assert "SET m.mb_dump_version = r.mb_dump_version, m.mb_owners = r.mb_owners REMOVE r.source, r.mb_dump_version, r.mb_owners" in split
+
+
+async def test_nothing_to_split_writes_nothing() -> None:
+    tx = ScriptedTx()
+
+    assert await _projections.split_shared_memberships(tx) == (0, 0)
+    assert len(tx.calls) == 1
+
+
+async def test_startup_split_runs_in_chunks_until_one_comes_back_short() -> None:
+    chunks = iter([(2, 2), (1, 1)])
+    calls: list[Any] = []
+
+    async def step(tx: Any, **_kwargs: Any) -> tuple[int, int]:
+        calls.append(tx)
+        return next(chunks)
+
+    with (
+        patch.object(service, "graph", graph_with(ScriptedTx())),
+        patch.object(_projections, "WITHDRAWAL_CHUNK", 2),
+        patch.object(_projections, "split_shared_memberships", step),
+    ):
+        assert await service.split_shared_memberships() == 3
+    assert len(calls) == 2
 
 
 async def test_relationship_withdrawal_refuses_a_type_it_does_not_write() -> None:

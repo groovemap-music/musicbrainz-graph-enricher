@@ -256,7 +256,7 @@ async def test_edges_record_their_owner_so_a_refusal_retracts_only_its_own() -> 
 
     await _projections.create_relationship_edges_batch(tx, relations, stats(), {"8": V})
 
-    (query,) = tx.queries("MERGE (a)-[r:MEMBER_OF]->(b)")
+    (query,) = tx.queries("MERGE (a)-[r:MEMBER_OF {source: 'musicbrainz'}]->(b)")
     assert "r.mb_owners = CASE WHEN" in query
     assert "THEN [row.owner]" in query  # a newer dump starts the list again
     assert "[o IN coalesce(r.mb_owners, []) WHERE o <> row.owner] + [row.owner]" in query  # the same dump adds to it

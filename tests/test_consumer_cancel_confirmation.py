@@ -210,9 +210,7 @@ async def test_main_sigterm_path_finishes_even_without_cancel_replies() -> None:
     connection.channel.return_value = channel
     manager = AsyncMock()
     manager.connect.return_value = connection
-    graph = MagicMock()
-    graph.session.return_value = AsyncMock()
-    graph.close = AsyncMock()
+    graph = neo4j_driver(session=neo4j_session(transaction=neo4j_transaction()))
     health = MagicMock()
     with (
         patch.dict("os.environ", {"STARTUP_DELAY": "0"}),
