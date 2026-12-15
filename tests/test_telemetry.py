@@ -17,10 +17,10 @@ from aio_pika.abc import AbstractIncomingMessage
 from common import telemetry
 from common.runtime_metrics import SECONDS_DURATION_BUCKETS
 from common.telemetry import setup_telemetry, shutdown_telemetry
+from meteorjson import dumps
 from neo4j.exceptions import ServiceUnavailable
 from opentelemetry.sdk.metrics import MeterProvider as SdkMeterProvider
 from opentelemetry.sdk.metrics.export import InMemoryMetricReader
-from orjson import dumps
 
 import brainzgraphinator.brainzgraphinator as bgmod
 from tests.neo4j_doubles import neo4j_driver, neo4j_transaction

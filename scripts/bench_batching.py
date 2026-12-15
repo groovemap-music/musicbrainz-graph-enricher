@@ -14,8 +14,8 @@ import time
 from typing import Any
 from unittest.mock import patch
 
+from meteorjson import dumps
 from neo4j import AsyncGraphDatabase
-from orjson import dumps
 
 import brainzgraphinator.brainzgraphinator as service
 

@@ -8,7 +8,7 @@ import re
 from datetime import UTC, datetime
 from typing import Any, NamedTuple, Protocol
 
-import orjson
+import meteorjson as orjson
 from common.media import families_of, map_musicbrainz_release, medium_label
 
 

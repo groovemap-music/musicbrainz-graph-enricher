@@ -11,8 +11,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from aio_pika.abc import AbstractIncomingMessage
 from common import DeliveryResult
+from meteorjson import dumps
 from neo4j.exceptions import ServiceUnavailable, SessionExpired
-from orjson import dumps
 
 import brainzgraphinator.brainzgraphinator as bgmod
 from brainzgraphinator.brainzgraphinator import (

@@ -8,8 +8,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from common import Settlement
+from meteorjson import dumps
 from neo4j.exceptions import ServiceUnavailable
-from orjson import dumps
 
 import brainzgraphinator.brainzgraphinator as service
 from brainzgraphinator import _projections

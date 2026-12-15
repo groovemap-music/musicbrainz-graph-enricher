@@ -1,0 +1,10 @@
+{
+  "consumer": "musicbrainz-graph-enricher",
+  "producer_compatibility_sha256": "0e0aa766ca69dcd2f0762fadf67c02f5a7e37990bde33d3612b56f30f5e2cce8",
+  "application_runtime": {
+    "package": "groovemap-runtime",
+    "tested_version": "0.1.0",
+    "tested_commit": "a81314453ac6d72870d415567d0fac330e5a9278"
+  },
+  "note": "Consumer-owned security runtime promotion; the immutable persistence producer contract is unchanged. Verified by this repository required checks."
+}

@@ -11,14 +11,14 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from common import DEFAULT_MAX_REQUEUES, MIN_PACED_WAIT_S, DeliveryResult, OutageBackoff, Settlement
 from common.outage_backoff import DEFAULT_INITIAL_DELAY
+from meteorjson import dumps
 from neo4j.exceptions import ServiceUnavailable
-from orjson import dumps
 
 import brainzgraphinator.brainzgraphinator as service
 from tests.neo4j_doubles import neo4j_transaction
 
 
-RUNTIME_REVISION = "c440b6f8c23850ab20eb2851d4603cb63a58ce91"
+RUNTIME_REVISION = "a81314453ac6d72870d415567d0fac330e5a9278"
 ROOT = Path(__file__).parent.parent
 
 
