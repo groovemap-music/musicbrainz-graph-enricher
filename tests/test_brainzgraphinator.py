@@ -66,6 +66,7 @@ class TestHealthData:
     @patch("brainzgraphinator.brainzgraphinator.last_message_time", {"artists": 0.0, "labels": 0.0, "release-groups": 0.0, "releases": 0.0})
     @patch("brainzgraphinator.brainzgraphinator.completed_files", set())
     @patch("brainzgraphinator.brainzgraphinator.consumer_watch_started_at", 0.0)
+    @patch("brainzgraphinator.brainzgraphinator.startup_complete", True)
     def test_health_data_healthy(self) -> None:
         """Health status is 'healthy' when graph is initialized."""
         data = get_health_data()
@@ -1150,6 +1151,7 @@ class TestCheckConsumersUnexpectedlyDead:
         """Health data shows stuck when consumers have died unexpectedly."""
         with (
             patch("brainzgraphinator.brainzgraphinator.graph", neo4j_driver()),
+            patch("brainzgraphinator.brainzgraphinator.startup_complete", True),
             patch("brainzgraphinator.brainzgraphinator.consumer_tags", {}),
             patch("brainzgraphinator.brainzgraphinator.completed_files", {"artists"}),
             patch("brainzgraphinator.brainzgraphinator.message_counts", {"artists": 10, "labels": 0, "release-groups": 0, "releases": 0}),
@@ -1165,6 +1167,7 @@ class TestCheckConsumersUnexpectedlyDead:
         """Health data shows healthy when every incomplete data type has a registered consumer."""
         with (
             patch("brainzgraphinator.brainzgraphinator.graph", neo4j_driver()),
+            patch("brainzgraphinator.brainzgraphinator.startup_complete", True),
             patch(
                 "brainzgraphinator.brainzgraphinator.consumer_tags",
                 {"artists": "tag-artists", "labels": "tag-labels", "release-groups": "tag-release-groups", "releases": "tag-releases"},
@@ -1182,6 +1185,7 @@ class TestCheckConsumersUnexpectedlyDead:
         """Health data not stuck when no messages have been processed yet."""
         with (
             patch("brainzgraphinator.brainzgraphinator.graph", neo4j_driver()),
+            patch("brainzgraphinator.brainzgraphinator.startup_complete", True),
             patch("brainzgraphinator.brainzgraphinator.consumer_tags", {}),
             patch("brainzgraphinator.brainzgraphinator.completed_files", set()),
             patch("brainzgraphinator.brainzgraphinator.message_counts", {"artists": 0, "labels": 0, "release-groups": 0, "releases": 0}),
@@ -2169,6 +2173,7 @@ class TestHealthDataAdditional:
         current = time.time()
         with (
             patch("brainzgraphinator.brainzgraphinator.graph", neo4j_driver()),
+            patch("brainzgraphinator.brainzgraphinator.startup_complete", True),
             patch(
                 "brainzgraphinator.brainzgraphinator.consumer_tags",
                 {"artists": "tag-artists", "labels": "tag-labels", "release-groups": "tag-release-groups", "releases": "tag-releases"},
@@ -2187,6 +2192,7 @@ class TestHealthDataAdditional:
         """Health data shows idle when consumers active but no recent messages."""
         with (
             patch("brainzgraphinator.brainzgraphinator.graph", neo4j_driver()),
+            patch("brainzgraphinator.brainzgraphinator.startup_complete", True),
             patch(
                 "brainzgraphinator.brainzgraphinator.consumer_tags",
                 {"artists": "tag-artists", "labels": "tag-labels", "release-groups": "tag-release-groups", "releases": "tag-releases"},
@@ -2203,6 +2209,7 @@ class TestHealthDataAdditional:
         """Health data shows unhealthy when graph is None but messages were processed."""
         with (
             patch("brainzgraphinator.brainzgraphinator.graph", None),
+            patch("brainzgraphinator.brainzgraphinator.startup_complete", True),
             patch(
                 "brainzgraphinator.brainzgraphinator.consumer_tags",
                 {"artists": "tag-artists", "labels": "tag-labels", "release-groups": "tag-release-groups", "releases": "tag-releases"},

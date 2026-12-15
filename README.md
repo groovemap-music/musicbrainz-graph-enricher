@@ -29,8 +29,9 @@ Replace the hostnames and credentials with your own, and attach the container to
 network that can reach both services. RabbitMQ credentials default to `groovemap` / `groovemap`;
 set `RABBITMQ_USERNAME` and `RABBITMQ_PASSWORD` if yours differ. `just image` needs network
 access because it fetches the pinned `groovemap-runtime` source. The health endpoint answers
-`503` until the service has connected to Neo4j and RabbitMQ and is `healthy`, so use
-`curl -i` to see the status code and body. The full variable list is under
+`503` with status `starting` until Neo4j has answered a query and a consumer is registered for
+every entity stream, then `200` `healthy`. It answers `503` `unhealthy` while the Neo4j driver's
+circuit breaker is open, so use `curl -i` to see the status code and body. The full variable list is under
 [Configuration](#configuration).
 
 ## Data flow

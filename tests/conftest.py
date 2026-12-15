@@ -59,6 +59,21 @@ def instant_outage_backoff(monkeypatch: pytest.MonkeyPatch):
     yield
 
 
+@pytest.fixture(autouse=True)
+def service_not_started(monkeypatch: pytest.MonkeyPatch):
+    """Start every test from a service that has not finished startup.
+
+    main() flips ``startup_complete`` on the module, so without this a test that runs main()
+    to its ready state would leave every later health assertion looking at a started service.
+    Tests of a running service patch ``startup_complete`` to True themselves.
+    """
+    import brainzgraphinator.brainzgraphinator as service
+
+    monkeypatch.setattr(service, "startup_complete", False)
+    monkeypatch.setattr(service, "startup_task", "Initializing Neo4j connection")
+    yield
+
+
 @pytest.fixture
 def mock_neo4j_driver():
     """Create an interface-faithful resilient Neo4j driver."""
