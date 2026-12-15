@@ -55,14 +55,29 @@ The health payload contains:
 - `message_counts` and `last_message_time` by entity stream;
 - `active_consumers` and `completed_files`;
 - `consumer_alarm_types`: incomplete streams whose consumer is missing or never delivered;
+- `neo4j_circuit`: the Neo4j driver's circuit-breaker state (`closed`, `open`, or `half_open`),
+  or `null` before the driver exists;
 - `enrichment_stats`;
 - `current_task`, including idle, startup, or stuck status; and
 - `timestamp`.
 
-A service with no Neo4j driver is `starting` before any work and `unhealthy` after activity. A
-connected service is `unhealthy` while `consumer_alarm_types` is non-empty or a consumer recovery
+The service is `starting` until startup has finished: Neo4j has answered the connectivity query,
+RabbitMQ is connected, and a consumer is registered for every entity stream. `current_task` names
+the step underway (`Initializing Neo4j connection`, `Connecting to RabbitMQ`, or `Registering
+consumers`). Readiness is reached once per process: a later empty consumer set, such as a
+completed run, is judged by the consumer alarms below, not reported as `starting` again.
+
+The service is `unhealthy`, whether or not startup has finished, while the Neo4j driver's circuit
+breaker is open: the driver has stopped trying the database, so nothing consumed can be written.
+Deliveries check the driver out as they arrive, and a background probe checks it out every 15 s,
+so an outage reaches the breaker, and the breaker sees the recovery, even while no message flows.
+The driver answers that probe from its last healthy verdict for up to 30 s, so an outage shows as
+`unhealthy` within about 45 s. Once the database is back, the first probe after the breaker's 30 s
+recovery timeout reconnects and the service reports `healthy` again.
+
+A started service is `unhealthy` while `consumer_alarm_types` is non-empty or a consumer recovery
 is pending. An incomplete stream is alarmed when its consumer is missing after messages have
 flowed or after the `STARTUP_IDLE_TIMEOUT` registration grace period, or when it never received a
 delivery after every sibling stream completed; see
-[stuck-state recovery](consumer-cancellation.md#stuck-state-recovery). Otherwise a connected
+[stuck-state recovery](consumer-cancellation.md#stuck-state-recovery). Otherwise a started
 service is healthy, including a completed idle run.

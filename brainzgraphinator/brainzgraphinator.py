@@ -18,6 +18,7 @@ from aio_pika.abc import AbstractIncomingMessage  # noqa: TC002 - runtime annota
 from common import (
     AsyncResilientNeo4jDriver,
     AsyncResilientRabbitMQ,
+    CircuitState,
     DatabaseUnavailableError,
     DeliveryResult,
     FailureKind,
@@ -114,6 +115,18 @@ queues: dict[str, Any] = {}  # {"artists": queue_object, ...}
 CONSUMER_CANCEL_DELAY = int(os.environ.get("CONSUMER_CANCEL_DELAY", "300"))  # Default 5 minutes
 CONSUMER_CANCEL_TIMEOUT = 5.0  # Bound confirmation and teardown within the shutdown grace period.
 consumer_recovery_requested = False
+
+# Startup readiness. get_health_data() answers `starting` until main() has verified Neo4j,
+# connected to RabbitMQ and registered every consumer; `startup_task` names the step underway.
+# Readiness is one-shot: a later empty consumer set (a completed run, a recovery) is judged by
+# the consumer alarms, not by these flags.
+startup_complete = False
+startup_task = "Initializing Neo4j connection"
+
+# How often the running service checks out the Neo4j driver so an outage, and the recovery
+# after it, reaches the driver's circuit breaker even while no message is being handled. The
+# driver itself probes at most once per health-check TTL (30 s), so this costs nothing extra.
+NEO4J_PROBE_INTERVAL = 15.0
 
 # Periodic queue checking settings
 QUEUE_CHECK_INTERVAL = int(os.environ.get("QUEUE_CHECK_INTERVAL", "3600"))  # Default 1 hour
@@ -547,13 +560,16 @@ def get_health_data() -> dict[str, Any]:
     if is_stuck:
         active_task = "STUCK - consumers died, awaiting recovery"
 
-    if graph is None:
-        if len(consumer_tags) == 0 and all(c == 0 for c in message_counts.values()):
-            status = "starting"
-            active_task = "Initializing Neo4j connection"
-        else:
-            status = "unhealthy"
-    elif is_stuck or consumer_recovery_requested:
+    neo4j_circuit = _neo4j_circuit_state()
+
+    if neo4j_circuit is CircuitState.OPEN:
+        # The driver has stopped trying Neo4j: nothing this service consumes can be written.
+        status = "unhealthy"
+        active_task = "Neo4j unavailable - circuit breaker open"
+    elif not startup_complete:
+        status = "starting"
+        active_task = startup_task
+    elif graph is None or is_stuck or consumer_recovery_requested:
         status = "unhealthy"
     else:
         status = "healthy"
@@ -566,10 +582,39 @@ def get_health_data() -> dict[str, Any]:
         "last_message_time": last_message_time.copy(),
         "active_consumers": list(consumer_tags.keys()),
         "consumer_alarm_types": alarm_types,
+        "neo4j_circuit": None if neo4j_circuit is None else neo4j_circuit.value,
         "completed_files": list(completed_files),
         "enrichment_stats": _get_enrichment_stats_snapshot(),
         "timestamp": datetime.now(UTC).isoformat(),
     }
+
+
+def _neo4j_circuit_state() -> CircuitState | None:
+    """The Neo4j driver's circuit-breaker state, or None before the driver exists."""
+    if graph is None:
+        return None
+    return graph.circuit_breaker.state
+
+
+async def neo4j_health_probe() -> None:
+    """Keep the Neo4j circuit breaker in step with the database while the service runs.
+
+    Deliveries check the driver out as they arrive, but an idle service handles none, so without
+    this an outage after startup never reaches the breaker (health stays `healthy` with no
+    database) and a breaker opened by an outage never sees the recovery (health stays
+    `unhealthy` after the database is back). get_connection() answers from the driver's last
+    verdict for its health-check TTL, then probes; a failed probe reconnects through the breaker.
+    """
+    while not shutdown_requested:
+        try:
+            await asyncio.sleep(NEO4J_PROBE_INTERVAL)
+            if graph is not None:
+                await graph.get_connection()
+        except asyncio.CancelledError:
+            break
+        except Exception as e:
+            circuit = _neo4j_circuit_state()
+            logger.warning("⚠️ Neo4j health probe failed", error=str(e), circuit=None if circuit is None else circuit.value)
 
 
 def _get_enrichment_stats_snapshot() -> dict[str, int]:
@@ -1481,6 +1526,10 @@ async def main() -> int:
     into the process exit status so Docker's ``restart: on-failure`` restarts it.
     """
     global config, graph, queues, rabbitmq_manager, active_connection, active_channel, connection_check_task, consumer_watch_started_at
+    global startup_complete, startup_task
+
+    startup_complete = False
+    startup_task = "Initializing Neo4j connection"
 
     # Set up signal handlers for graceful shutdown
     signal.signal(signal.SIGINT, signal_handler)
@@ -1540,6 +1589,7 @@ async def main() -> int:
         return EXIT_STARTUP_FAILED
 
     print(STARTUP_BANNER)
+    startup_task = "Connecting to RabbitMQ"
 
     # Initialize resilient RabbitMQ connection manager
     rabbitmq_manager = AsyncResilientRabbitMQ(
@@ -1595,6 +1645,7 @@ async def main() -> int:
             queues[data_type] = await declare_stream_queue(channel, WIRE_CONSUMER_NAME, data_type)
 
         # Start consuming from each queue
+        startup_task = "Registering consumers"
         connection_consumer_tags.clear()
         consumer_watch_started_at = time.time()
         for data_type in MUSICBRAINZ_DATA_TYPES:
@@ -1603,6 +1654,7 @@ async def main() -> int:
             _register_consumer(data_type, consumer_tag, recovered=False)
             logger.info(f"✅ Started consuming {data_type} MusicBrainz messages")
 
+        startup_complete = True
         logger.info(
             "🚀 musicbrainz-graph-enricher is ready and consuming MusicBrainz messages",
             data_types=MUSICBRAINZ_DATA_TYPES,
@@ -1611,6 +1663,7 @@ async def main() -> int:
         # Start background tasks
         progress_task = asyncio.create_task(progress_reporter())
         connection_check_task = asyncio.create_task(periodic_queue_checker())
+        neo4j_probe_task = asyncio.create_task(neo4j_health_probe())
 
         try:
             while not shutdown_requested:
@@ -1625,10 +1678,13 @@ async def main() -> int:
             await cancel_all_consumers()
 
             progress_task.cancel()
+            neo4j_probe_task.cancel()
             if connection_check_task:
                 connection_check_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await progress_task
+            with contextlib.suppress(asyncio.CancelledError):
+                await neo4j_probe_task
             if connection_check_task:
                 with contextlib.suppress(asyncio.CancelledError):
                     await connection_check_task
