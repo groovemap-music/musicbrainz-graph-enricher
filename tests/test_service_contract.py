@@ -1,5 +1,6 @@
 """Import and promoted catalog-contract smoke tests."""
 
+import ast
 from pathlib import Path
 
 import brainzgraphinator.brainzgraphinator as service
@@ -14,6 +15,45 @@ from brainzgraphinator.queue_names import (
 
 
 ROOT = Path(__file__).parent.parent
+PACKAGE = ROOT / "brainzgraphinator"
+# Callables that read one environment variable named by their first argument.
+_ENV_READERS = {"getenv", "get_secret"}
+
+
+def _is_environ(node: ast.expr) -> bool:
+    return (isinstance(node, ast.Name) and node.id == "environ") or (isinstance(node, ast.Attribute) and node.attr == "environ")
+
+
+def _env_reads() -> tuple[dict[str, str | None], list[str]]:
+    """Every environment variable the package reads, with its literal default (None when it has none).
+
+    The second value lists reads whose name is not a string literal: those cannot be checked
+    against the documentation, so the contract test rejects them.
+    """
+    reads: dict[str, str | None] = {}
+    unchecked: list[str] = []
+    for source in sorted(PACKAGE.rglob("*.py")):
+        for node in ast.walk(ast.parse(source.read_text(), str(source))):
+            if isinstance(node, ast.Subscript) and _is_environ(node.value):
+                key = node.slice
+            elif isinstance(node, ast.Call) and (
+                (isinstance(node.func, ast.Name) and node.func.id in _ENV_READERS)
+                or (isinstance(node.func, ast.Attribute) and node.func.attr in _ENV_READERS)
+                or (isinstance(node.func, ast.Attribute) and node.func.attr == "get" and _is_environ(node.func.value))
+            ):
+                if not node.args:
+                    continue
+                key = node.args[0]
+            else:
+                continue
+            if not (isinstance(key, ast.Constant) and isinstance(key.value, str)):
+                unchecked.append(f"{source.relative_to(ROOT)}:{node.lineno}")
+                continue
+            default = None
+            if isinstance(node, ast.Call) and len(node.args) > 1 and isinstance(node.args[1], ast.Constant):
+                default = str(node.args[1].value)
+            reads[key.value] = default
+    return reads, unchecked
 
 
 def test_service_import_exposes_entry_point() -> None:
@@ -76,6 +116,59 @@ def test_documentation_matches_the_source_specific_runtime_contract() -> None:
         assert f"`{metric}`" in readme
     for recipe in ("just check", "just audit", "just image", "just release-dry-run"):
         assert recipe in readme
+
+
+def test_environment_scan_finds_the_package_reads() -> None:
+    reads, _ = _env_reads()
+    assert {
+        "NEO4J_HOST",
+        "NEO4J_USERNAME",
+        "HEALTH_PORT",
+        "MUSICBRAINZ_EXCHANGE_PREFIX",
+        "STARTUP_DELAY",
+        "NEO4J_BATCH_MODE",
+        "NEO4J_BATCH_LINGER",
+        "MB_REPLAY_GATE",
+    } <= reads.keys()
+    assert reads["NEO4J_BATCH_SIZE"] == "100"
+
+
+def test_every_environment_variable_the_package_reads_is_documented_with_its_default() -> None:
+    readme = (ROOT / "README.md").read_text()
+    reads, unchecked = _env_reads()
+
+    assert unchecked == [], "environment reads must name their variable with a string literal"
+    for variable, default in sorted(reads.items()):
+        assert f"`{variable}`" in readme, f"{variable} is read but not documented in README.md"
+        if default is not None:
+            row = f"| `{variable}` | `{default}` |"
+            assert row in readme, f"README.md needs a configuration row starting {row!r}"
+
+
+def test_retired_batch_flush_interval_is_neither_read_nor_documented() -> None:
+    reads, _ = _env_reads()
+    docs = [ROOT / "README.md", *(ROOT / "docs").glob("*.md")]
+
+    assert "NEO4J_BATCH_FLUSH_INTERVAL" not in reads
+    assert not hasattr(service, "BATCH_FLUSH_INTERVAL")
+    assert [path.name for path in docs if "NEO4J_BATCH_FLUSH_INTERVAL" in path.read_text()] == []
+
+
+def test_event_flow_documents_the_cross_message_write_batching() -> None:
+    event_flow = (ROOT / "docs/musicbrainz-sync.md").read_text()
+
+    for variable in ("NEO4J_BATCH_MODE", "NEO4J_BATCH_SIZE", "NEO4J_BATCH_LINGER", "NEO4J_SERIALIZE_FLUSHES"):
+        assert f"`{variable}" in event_flow, f"docs/musicbrainz-sync.md does not mention {variable}"
+    # The pre-v0.5.0 write model: one transaction per delivery, batching knobs as no-ops.
+    readme = (ROOT / "README.md").read_text()
+    for stale in (
+        "does not aggregate records into a shared transaction",
+        "per-delivery transaction model",
+        "do not enable batching",
+        "Each delivery writes exactly one record",
+    ):
+        assert stale not in event_flow
+        assert stale not in readme
 
 
 def test_public_docs_exclude_private_planning_material() -> None:

@@ -159,8 +159,6 @@ BATCH_LINGER = float(os.environ.get("NEO4J_BATCH_LINGER", "0.05"))
 # flushes no longer deadlock even with many small batches (docs/media-family-contention.md); this
 # remains as an opt-in to serialize commits.
 SERIALIZE_FLUSHES = os.environ.get("NEO4J_SERIALIZE_FLUSHES", "false").lower() == "true"
-# Legacy knob, still readable for environment compatibility; BATCH_LINGER governs flush timing.
-BATCH_FLUSH_INTERVAL = float(os.environ.get("NEO4J_BATCH_FLUSH_INTERVAL", "5.0"))
 
 # Connection state tracking
 rabbitmq_manager: Any = None  # Will hold AsyncResilientRabbitMQ instance
