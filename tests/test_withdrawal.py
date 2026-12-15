@@ -12,7 +12,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 from common import Settlement
-from orjson import dumps
+from meteorjson import dumps
 
 import brainzgraphinator.brainzgraphinator as service
 from brainzgraphinator import _projections
