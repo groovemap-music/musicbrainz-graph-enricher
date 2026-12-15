@@ -181,9 +181,9 @@ async def test_duplicate_records_in_one_batch_leave_the_last_one(neo4j_driver: A
     # Seed the node with the digest of whichever record will NOT be applied last, so one of the
     # two rows is an "unchanged replay" and the other is not: the order-sensitive case.
     seeded, delivered = ([newer], [older, newer]) if stored_is_last else ([older], [newer, older])
-    assert await batch(neo4j_driver, _projections.enrich_artists_batch, seeded) == [True]
+    assert await batch(neo4j_driver, _projections.enrich_artists_batch, seeded) == [_projections.Match.ENRICHED]
 
-    assert await batch(neo4j_driver, _projections.enrich_artists_batch, delivered) == [True, True]
+    assert await batch(neo4j_driver, _projections.enrich_artists_batch, delivered) == [_projections.Match.ENRICHED] * 2
 
     final = delivered[-1]
     assert await run(neo4j_driver, "MATCH (a:Artist {id: 'a1'}) RETURN a.mb_type AS t, a.mb_hash AS h") == [
@@ -196,7 +196,7 @@ async def test_duplicate_releases_in_one_batch_keep_only_the_last_media(neo4j_dr
     def release(medium: str) -> dict[str, Any]:
         return {"id": "mb-r1", "discogs_release_id": "r1", "media": {"items": [{"medium": medium, "family": "optical", "qty": 1}]}}
 
-    assert await batch(neo4j_driver, _projections.enrich_releases_batch, [release("cd"), release("dvd")]) == [True, True]
+    assert await batch(neo4j_driver, _projections.enrich_releases_batch, [release("cd"), release("dvd")]) == [_projections.Match.ENRICHED] * 2
 
     rows = await run(neo4j_driver, "MATCH (:Release {id: 'r1'})-[:ISSUED_ON {source: 'musicbrainz'}]->(m) RETURN m.id AS id")
     assert rows == [{"id": "dvd"}]
