@@ -176,7 +176,18 @@ enrichment_stats = {
     "relationships_updated": 0,
     "relationships_skipped_missing_side": 0,
     "replays_skipped_unchanged": 0,
+    "records_skipped_older": 0,
+    "entities_withdrawn": 0,
+    "relationships_withdrawn": 0,
 }
+
+# Deliveries of each stream that have started and not yet settled. extraction_complete waits for
+# the ones that started before it, so its withdrawal sweep never runs ahead of a record of the same
+# dump still in flight (see sweep_withdrawn).
+# Each is keyed by a sequence number taken when the delivery arrives, so "before" is arrival order.
+_in_flight: dict[str, dict[int, asyncio.Future[None]]] = {}
+_delivery_sequence = 0
+_delivery_number: contextvars.ContextVar[int | None] = contextvars.ContextVar("musicbrainz_delivery_number", default=None)
 
 # ── Telemetry ────────────────────────────────────────────────────────────
 #
@@ -748,6 +759,10 @@ async def check_file_completion(data: dict[str, Any], data_type: str, message: A
             version=data.get("version"),
         )
 
+        # Withdraw what this dump no longer asserts before the stream is marked complete. A
+        # failure raises, and the delivery is requeued and swept again: the sweep is idempotent.
+        await sweep_withdrawn(data_type, data.get("version"))
+
         # extraction_complete is this type's terminal signal, so it must also
         # (re-)mark the type complete. completed_files is otherwise written only by
         # file_complete and ERASED by _recover_consumers for any type whose queue
@@ -764,6 +779,94 @@ async def check_file_completion(data: dict[str, Any], data_type: str, message: A
         return True
 
     return False
+
+
+async def _settle_earlier_deliveries(data_type: str) -> None:
+    """Wait until every delivery of this stream that started before the caller has settled."""
+    own = _delivery_number.get()
+    earlier = [future for number, future in _in_flight.get(data_type, {}).items() if own is None or number < own]
+    if earlier:
+        await asyncio.wait(earlier)
+
+
+async def _sweep_in_chunks(step: Any) -> tuple[int, int, int]:
+    """Run one withdrawal step in its own write transactions until a chunk comes back short."""
+    if graph is None:
+        raise RuntimeError("Neo4j driver not initialized")
+    totals = [0, 0, 0]
+    while True:
+        counts: tuple[int, ...] = ()
+        async with graph.session(database="neo4j") as session:
+
+            async def tx_fn(tx: Any) -> bool:
+                nonlocal counts
+                counts = await step(tx)
+                return True
+
+            await session.execute_write(tx_fn)
+        for position, value in enumerate(counts[1:]):
+            totals[position] += value
+        if counts[0] < _projections.WITHDRAWAL_CHUNK:
+            return totals[0], totals[1], totals[2]
+
+
+async def sweep_withdrawn(data_type: str, version: Any) -> None:
+    """Withdraw the MusicBrainz data the completed dump `version` no longer asserts for this stream.
+
+    Nodes and artist relationships stamped by an older dump lose their MusicBrainz properties and
+    are deleted respectively (a shared MEMBER_OF only loses the MusicBrainz claim). Unstamped data
+    is included once the graph proves an earlier dump was stamped. A version that is not a dump
+    version orders nothing, so the sweep is skipped.
+    """
+    dump_version = _projections.dump_version_of(version)
+    if dump_version is None:
+        logger.warning("⚠️ Skipping the withdrawal sweep: extraction_complete has no dump version", data_type=data_type, version=version)
+        return
+    if graph is None:
+        raise RuntimeError("Neo4j driver not initialized")
+    await _settle_earlier_deliveries(data_type)
+
+    proven = False
+    async with graph.session(database="neo4j") as session:
+
+        async def prove(tx: Any) -> bool:
+            nonlocal proven
+            proven = await _projections.withdrawal_proven(tx, data_type, dump_version)
+            return True
+
+        await session.execute_read(prove)
+
+    # Unstamped data first, then older stamps: the older stamps are the proof, so a sweep that
+    # fails part-way and is redelivered still finds it. Relationships before nodes, for the same
+    # reason: the proof is read from the nodes.
+    passes = [True, False] if proven else [False]
+    deleted = unclaimed = 0
+    if data_type == "artists":
+        for edge_type in sorted(set(_projections.MB_RELATIONSHIP_MAP.values())):
+            for unstamped in passes:
+                gone, kept, _ = await _sweep_in_chunks(
+                    lambda tx, edge_type=edge_type, unstamped=unstamped: _projections.withdraw_stale_relationships(
+                        tx, edge_type, dump_version, unstamped=unstamped
+                    )
+                )
+                deleted, unclaimed = deleted + gone, unclaimed + kept
+    withdrawn = 0
+    for unstamped in passes:
+        count, _, _ = await _sweep_in_chunks(
+            lambda tx, unstamped=unstamped: _projections.withdraw_stale_nodes(tx, data_type, dump_version, unstamped=unstamped)
+        )
+        withdrawn += count
+
+    await _merge_global_stats({"entities_withdrawn": withdrawn, "relationships_withdrawn": deleted + unclaimed})
+    logger.info(
+        "🧹 Withdrew MusicBrainz data the dump no longer has",
+        data_type=data_type,
+        version=dump_version,
+        nodes=withdrawn,
+        relationships_deleted=deleted,
+        relationships_unclaimed=unclaimed,
+        unstamped_included=proven,
+    )
 
 
 async def enrich_artist(tx: Any, record: dict[str, Any], stats: dict[str, int] | None = None) -> bool:
@@ -1107,18 +1210,38 @@ def make_message_handler(data_type: str, enrich_fn: _projections.Projection) -> 
                 # Known database outages escape to the classifier and wait exactly once.
                 return DeliveryResult(Settlement.REQUEUE, "failed", type(e).__name__)
 
-        return await run_delivery(
-            message,
-            operation,
-            classifier=classify_delivery_failure,
-            observer=delivery_observer,
-            destination=destination,
-            entity=data_type,
-            headers=getattr(message, "headers", None),
-            wait_before_requeue=wait_before_requeue,
-        )
+        settled, token = _begin_delivery(data_type)
+        try:
+            return await run_delivery(
+                message,
+                operation,
+                classifier=classify_delivery_failure,
+                observer=delivery_observer,
+                destination=destination,
+                entity=data_type,
+                headers=getattr(message, "headers", None),
+                wait_before_requeue=wait_before_requeue,
+            )
+        finally:
+            _end_delivery(data_type, settled, token)
 
     return handler
+
+
+def _begin_delivery(data_type: str) -> tuple[int, contextvars.Token[int | None]]:
+    """Register a delivery as in flight, numbered in arrival order; synchronous, so order holds."""
+    global _delivery_sequence
+    _delivery_sequence += 1
+    number = _delivery_sequence
+    _in_flight.setdefault(data_type, {})[number] = asyncio.get_running_loop().create_future()
+    return number, _delivery_number.set(number)
+
+
+def _end_delivery(data_type: str, number: int, token: contextvars.Token[int | None]) -> None:
+    future = _in_flight.get(data_type, {}).pop(number, None)
+    if future is not None and not future.done():
+        future.set_result(None)
+    _delivery_number.reset(token)
 
 
 on_artist_message = make_message_handler("artists", enrich_artist)

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
 from datetime import UTC, datetime
 from typing import Any, NamedTuple, Protocol
 
@@ -218,8 +219,9 @@ async def create_relationship_edges(
     source_discogs_id: str,
     relations: list[dict[str, Any]],
     stats: dict[str, int],
+    dump_version: str | None = None,
 ) -> None:
-    """Project supported MusicBrainz artist relationships."""
+    """Project supported MusicBrainz artist relationships, stamped with the record's dump version."""
     for relation in relations:
         edge_type = MB_RELATIONSHIP_MAP.get(relation.get("type", ""))
         if edge_type is None:
@@ -237,9 +239,10 @@ async def create_relationship_edges(
 
         # Cypher relationship types cannot be parameters; edge_type is restricted to the map.
         result = await tx.run(
-            f"MATCH (a:Artist {{id: $source_id}}) MATCH (b:Artist {{id: $target_id}}) MERGE (a)-[r:{edge_type}]->(b) SET r.source = 'musicbrainz'",
+            f"MATCH (a:Artist {{id: $source_id}}) MATCH (b:Artist {{id: $target_id}}) MERGE (a)-[r:{edge_type}]->(b) {_EDGE_ASSERTION.format(version='$dump_version')}",
             source_id=edge_source_id,
             target_id=edge_target_id,
+            dump_version=dump_version,
         )
         summary = await result.consume()
         if summary.counters.relationships_created > 0:
@@ -299,28 +302,84 @@ def payload_hash(*parts: Any) -> str:
     return f"{HASH_VERSION}:{digest}"
 
 
+# ── Dump versions: ordering and withdrawal ───────────────────────────────
+#
+# Every record message carries the `dump_version` of the MusicBrainz dump it was extracted from,
+# and the extraction's `extraction_complete` carries the same value as `version`. Each node and
+# each artist relationship this service writes stores, as `mb_dump_version`, the newest dump that
+# asserted it. The stamp is written even when the payload-hash gate skips the enrichment, because
+# a record that is unchanged between dumps is still present in the new one. On
+# `extraction_complete` the withdrawal sweep (`withdraw_stale_nodes`, `withdraw_stale_relationships`)
+# removes what that dump no longer asserts: the MusicBrainz properties of every node, and every
+# relationship, whose stamp is older than its version.
+#
+# The semantics follow musicbrainz-sql-loader's ordering guard. Only versions shaped `YYYYMMDD` or
+# `YYYYMMDD-HHMMSS` order anything; for those, string order is dump order. Anything else is no
+# version: a value like `bench` would otherwise sort after every real dump. A record older than
+# the node's stamp writes nothing at all (not the node, its stamp, its relationships or its media),
+# so a dead letter replayed after a newer dump cannot bring back what that dump dropped. A record
+# with no version never replaces a stamped node; a node with no stamp takes any record.
+
+DUMP_VERSION_SHAPE = re.compile(r"\d{8}(?:-\d{6})?")
+
+
+def dump_version_of(value: Any) -> str | None:
+    """Return the value as a dump version when it is shaped like one, else `None`."""
+    return value if isinstance(value, str) and DUMP_VERSION_SHAPE.fullmatch(value) else None
+
+
+def record_dump_version(record: dict[str, Any]) -> str | None:
+    """Return the dump version a record is ordered and stamped by, or `None` when it has no usable one."""
+    return dump_version_of(record.get("dump_version"))
+
+
+def _newer_stamp(var: str, version: str) -> str:
+    """Cypher for `var.mb_dump_version` raised to `version`, never lowered and never cleared by a null."""
+    return f"CASE WHEN {version} IS NOT NULL AND ({var}.mb_dump_version IS NULL OR {version} > {var}.mb_dump_version) THEN {version} ELSE {var}.mb_dump_version END"
+
+
+# What every artist relationship write sets on the merged edge `r`. `mb_created` marks an edge
+# this service created, as opposed to one it merged onto: MEMBER_OF is also written by the Discogs
+# enricher, and the withdrawal sweep must not delete a membership Discogs asserts (see
+# `withdraw_stale_relationships`). `source` stays set on every edge MusicBrainz asserts, as the
+# catalog API reads it.
+_EDGE_ASSERTION = "ON CREATE SET r.mb_created = true SET r.source = 'musicbrainz', r.mb_dump_version = " + _newer_stamp("r", "{version}")
+
+
 def _gated_cypher(label: str, var: str, fields: list[tuple[str, str]], *, batch: bool, relations: bool = False) -> str:
     """Build the MATCH-then-conditional-SET statement for one entity kind.
 
-    The SET runs only when the stored digest differs. The statement still returns the matched
-    node (and whether it changed) so callers can tell "no Discogs match" from "unchanged".
+    The SET runs only when the stored digest differs and the record is not older than the node's
+    stamp. The stamp is raised separately, so an unchanged record from a newer dump still records
+    that the dump asserted the node. The statement returns the matched node, whether it changed
+    and whether it was refused as older, so callers can tell "no Discogs match" from "unchanged"
+    from "stale".
     """
     source = "row." if batch else "$"
+    version = f"{source}mb_dump_version"
     match_id = "row.discogs_id" if batch else "$discogs_id"
     assignments = ", ".join(f"{var}.{prop} = {source}{key}" for prop, key in fields)
     prefix = "UNWIND $rows AS row " if batch else ""
     with_row = f"{var}, row" if batch else var
     returned = "row.idx AS idx" if batch else f"{var}.id AS matched_id"
-    changed = f"({var}.mb_hash IS NULL OR {var}.mb_hash <> {source}mb_hash)" if REPLAY_GATE else "true"
+    stale = f"({var}.mb_dump_version IS NOT NULL AND ({version} IS NULL OR {version} < {var}.mb_dump_version))"
+    differs = f"({var}.mb_hash IS NULL OR {var}.mb_hash <> {source}mb_hash)" if REPLAY_GATE else "true"
     # Artists also report the relations digest of their last fully projected relation set.
     extra = f", {var}.mb_relations_hash AS relations_hash" if relations else ""
     return (
         f"{prefix}MATCH ({var}:{label} {{id: {match_id}}}) "
-        f"WITH {with_row}, {changed} AS changed "
+        f"WITH {with_row}, {stale} AS stale "
+        f"WITH {with_row}, stale, (NOT stale AND {differs}) AS changed "
         "FOREACH (_ IN CASE WHEN changed THEN [1] ELSE [] END | "
         f"SET {assignments}, {var}.mb_hash = {source}mb_hash, {var}.mb_updated_at = $mb_updated_at) "
-        f"RETURN {returned}, changed{extra}"
+        f"FOREACH (_ IN CASE WHEN {version} IS NOT NULL AND ({var}.mb_dump_version IS NULL OR {version} > {var}.mb_dump_version) THEN [1] ELSE [] END | "
+        f"SET {var}.mb_dump_version = {version}) "
+        f"RETURN {returned}, changed, stale{extra}"
     )
+
+
+def _count_stale(stats: dict[str, int], count: int = 1) -> None:
+    stats["records_skipped_older"] = stats.get("records_skipped_older", 0) + count
 
 
 def _record_outcome(matched: Any, stats: dict[str, int]) -> bool:
@@ -329,6 +388,9 @@ def _record_outcome(matched: Any, stats: dict[str, int]) -> bool:
         stats["entities_skipped_no_discogs_match"] += 1
         return False
     stats["entities_enriched"] += 1
+    if matched.get("stale"):
+        _count_stale(stats)
+        return False
     changed = bool(matched.get("changed", True))
     if not changed:
         stats["replays_skipped_unchanged"] = stats.get("replays_skipped_unchanged", 0) + 1
@@ -360,14 +422,16 @@ async def enrich_artist(tx: Any, record: dict[str, Any], stats: dict[str, int]) 
         **row,
         mb_hash=payload_hash(row, relations),
         mb_updated_at=datetime.now(UTC).isoformat(),
+        mb_dump_version=record_dump_version(record),
     )
     matched = await result.single()
     _record_outcome(matched, stats)
     # The per-message path never gates relationships: it cannot tell a relation skipped for a
     # missing target from an unchanged one, and the MERGEs are idempotent. Only the batch path,
-    # which can, keeps a relations digest (see enrich_artists_batch).
-    if relations and matched:
-        await create_relationship_edges(tx, discogs_id, relations, stats)
+    # which can, keeps a relations digest (see enrich_artists_batch). A record older than the
+    # node's stamp projects nothing.
+    if relations and matched and not matched.get("stale"):
+        await create_relationship_edges(tx, discogs_id, relations, stats, record_dump_version(record))
     return True
 
 
@@ -385,6 +449,7 @@ async def enrich_label(tx: Any, record: dict[str, Any], stats: dict[str, int]) -
         **row,
         mb_hash=payload_hash(row, None),
         mb_updated_at=datetime.now(UTC).isoformat(),
+        mb_dump_version=record_dump_version(record),
     )
     _record_outcome(await result.single(), stats)
     return True
@@ -424,6 +489,7 @@ async def enrich_release(tx: Any, record: dict[str, Any], stats: dict[str, int])
         **row,
         mb_hash=payload_hash(row, _media_digest(record)),
         mb_updated_at=datetime.now(UTC).isoformat(),
+        mb_dump_version=record_dump_version(record),
     )
     matched = await result.single()
     if _record_outcome(matched, stats):
@@ -445,6 +511,7 @@ async def enrich_release_group(tx: Any, record: dict[str, Any], stats: dict[str,
         **row,
         mb_hash=payload_hash(row, None),
         mb_updated_at=datetime.now(UTC).isoformat(),
+        mb_dump_version=record_dump_version(record),
     )
     _record_outcome(await result.single(), stats)
     return True
@@ -495,8 +562,26 @@ class Outcome(NamedTuple):
     """What one record of a batch did to its node."""
 
     matched: bool
-    changed: bool  # written by this batch (False for an unchanged replay and for a superseded duplicate)
+    changed: bool  # written by this batch (False for an unchanged replay, a superseded duplicate and an older record)
     stored_relations_hash: Any  # the artist's last fully projected relations digest, if any
+    current: bool  # the record this batch applied to its node: not superseded in the batch, not older than the node
+
+
+def _representatives(records: list[dict[str, Any]], id_key: str) -> dict[str, int]:
+    """Map each Discogs id to the index of the record a batch applies to it.
+
+    That is the newest record by dump version and, among equals, the last one, as sequential
+    delivery would leave the node. A record with no version counts as older than any that has one.
+    """
+    chosen: dict[str, int] = {}
+    for index, record in enumerate(records):
+        if record.get(id_key) is None:
+            continue
+        key = str(record[id_key])
+        prior = chosen.get(key)
+        if prior is None or (record_dump_version(record) or "") >= (record_dump_version(records[prior]) or ""):
+            chosen[key] = index
+    return chosen
 
 
 async def _run_entity_batch(
@@ -512,41 +597,52 @@ async def _run_entity_batch(
 ) -> list[Outcome]:
     """Write the changed records with one UNWIND and report each record's outcome.
 
-    Several records for the same Discogs id collapse to the last one, as sequential delivery
-    would leave the node; a single statement never carries two rows for one node, so the
-    stored-digest comparison cannot let an older record overwrite a newer one. Earlier
-    duplicates share the node's matched flag and report unchanged.
+    Several records for the same Discogs id collapse to one (see `_representatives`); a single
+    statement never carries two rows for one node, so the stored-digest comparison cannot let an
+    older record overwrite a newer one. The other duplicates share the node's matched flag and
+    report unchanged.
     """
     label, var, fields = spec
     now = datetime.now(UTC).isoformat()
-    last_index: dict[str, int] = {}
-    for index, record in enumerate(records):
-        if record.get(id_key) is not None:
-            last_index[str(record[id_key])] = index
+    chosen = _representatives(records, id_key)
 
     rows: list[dict[str, Any]] = []
-    for index in sorted(last_index.values()):
+    for index in sorted(chosen.values()):
         record = records[index]
         row = build_row(record)
-        rows.append({"idx": index, "discogs_id": str(record[id_key]), **row, "mb_hash": payload_hash(row, extra_hash(record))})
+        rows.append(
+            {
+                "idx": index,
+                "discogs_id": str(record[id_key]),
+                **row,
+                "mb_hash": payload_hash(row, extra_hash(record)),
+                "mb_dump_version": record_dump_version(record),
+            }
+        )
 
-    written: dict[int, tuple[bool, Any]] = {}
+    written: dict[int, tuple[bool, Any, bool]] = {}
     if rows:
         result = await tx.run(_gated_cypher(label, var, fields, batch=True, relations=relations), rows=rows, mb_updated_at=now)
-        written = {int(row["idx"]): (bool(row["changed"]), row.get("relations_hash") if relations else None) async for row in result}
+        written = {
+            int(row["idx"]): (bool(row["changed"]), row.get("relations_hash") if relations else None, bool(row.get("stale"))) async for row in result
+        }
 
     outcomes: list[Outcome] = []
     for index, record in enumerate(records):
-        representative = last_index.get(str(record[id_key])) if record.get(id_key) is not None else None
+        representative = chosen.get(str(record[id_key])) if record.get(id_key) is not None else None
         if representative is None or representative not in written:
-            outcomes.append(Outcome(False, False, None))
+            outcomes.append(Outcome(False, False, None, False))
         else:
-            changed, stored = written[representative]
-            outcomes.append(Outcome(True, changed and index == representative, stored))
+            changed, stored, stale = written[representative]
+            mine = index == representative
+            outcomes.append(Outcome(True, changed and mine, stored, mine and not stale))
     matched = sum(outcome.matched for outcome in outcomes)
     stats["entities_enriched"] += matched
     stats["entities_skipped_no_discogs_match"] += len(outcomes) - matched
-    stats["replays_skipped_unchanged"] = stats.get("replays_skipped_unchanged", 0) + sum(not changed for changed, _ in written.values())
+    stats["replays_skipped_unchanged"] = stats.get("replays_skipped_unchanged", 0) + sum(
+        not changed and not stale for changed, _, stale in written.values()
+    )
+    _count_stale(stats, sum(stale for _, _, stale in written.values()))
     return outcomes
 
 
@@ -564,18 +660,18 @@ def _artist_row(record: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-async def create_relationship_edges_batch(
-    tx: Any,
+def _edge_rows(
     relations: list[tuple[str, dict[str, Any]]],
-    stats: dict[str, int],
-) -> dict[str, bool]:
-    """Project supported relationships for many source artists, one UNWIND per edge type.
+    versions: dict[str, str | None],
+) -> tuple[dict[str, list[dict[str, Any]]], dict[str, int], int]:
+    """Group supported relations into per-edge-type rows in canonical direction.
 
-    Returns, per source artist, whether every supported relation was projected. A relation whose
-    target is missing or not yet in the graph leaves its artist incomplete.
+    Returns the rows by edge type, how many supported relations each owner has, and how many of
+    them name no target.
     """
-    by_type: dict[str, list[dict[str, str]]] = {}
+    by_type: dict[str, list[dict[str, Any]]] = {}
     expected: dict[str, int] = {}
+    missing = 0
     for source_discogs_id, relation in relations:
         edge_type = MB_RELATIONSHIP_MAP.get(relation.get("type", ""))
         if edge_type is None:
@@ -584,12 +680,31 @@ async def create_relationship_edges_batch(
         expected[owner] = expected.get(owner, 0) + 1
         target_discogs_id = relation.get("target_discogs_artist_id")
         if target_discogs_id is None:
-            stats["relationships_skipped_missing_side"] += 1
+            missing += 1
             continue
         edge_source_id, edge_target_id = owner, str(target_discogs_id)
         if relation.get("direction") == "backward":
             edge_source_id, edge_target_id = edge_target_id, edge_source_id
-        by_type.setdefault(edge_type, []).append({"owner": owner, "source_id": edge_source_id, "target_id": edge_target_id})
+        by_type.setdefault(edge_type, []).append(
+            {"owner": owner, "source_id": edge_source_id, "target_id": edge_target_id, "dump_version": versions.get(owner)}
+        )
+    return by_type, expected, missing
+
+
+async def create_relationship_edges_batch(
+    tx: Any,
+    relations: list[tuple[str, dict[str, Any]]],
+    stats: dict[str, int],
+    versions: dict[str, str | None] | None = None,
+) -> dict[str, bool]:
+    """Project supported relationships for many source artists, one UNWIND per edge type.
+
+    Each edge is stamped with its owner's dump version (`versions`, by owner). Returns, per source
+    artist, whether every supported relation was projected. A relation whose target is missing or
+    not yet in the graph leaves its artist incomplete.
+    """
+    by_type, expected, missing = _edge_rows(relations, versions or {})
+    stats["relationships_skipped_missing_side"] += missing
 
     projected: dict[str, int] = {}
     for edge_type, rows in by_type.items():
@@ -597,7 +712,7 @@ async def create_relationship_edges_batch(
         result = await tx.run(
             "UNWIND $rows AS row "
             "MATCH (a:Artist {id: row.source_id}) MATCH (b:Artist {id: row.target_id}) "
-            f"MERGE (a)-[r:{edge_type}]->(b) SET r.source = 'musicbrainz' "
+            f"MERGE (a)-[r:{edge_type}]->(b) {_EDGE_ASSERTION.format(version='row.dump_version')} "
             "RETURN row.owner AS owner, count(*) AS matched",
             rows=rows,
         )
@@ -613,13 +728,31 @@ async def create_relationship_edges_batch(
     return {owner: projected.get(owner, 0) >= count for owner, count in expected.items()}
 
 
+async def stamp_relationship_edges_batch(tx: Any, relations: list[tuple[str, dict[str, Any]]], versions: dict[str, str | None]) -> None:
+    """Record that a newer dump still asserts relationships the relations digest let through unchanged.
+
+    Only the stamp is written, and only on edges this service already asserts; nothing is created.
+    """
+    by_type, _, _ = _edge_rows(relations, versions)
+    for edge_type, rows in by_type.items():
+        await tx.run(
+            "UNWIND $rows AS row "
+            f"MATCH (:Artist {{id: row.source_id}})-[r:{edge_type}]->(:Artist {{id: row.target_id}}) "
+            "WHERE r.source = 'musicbrainz' AND row.dump_version IS NOT NULL "
+            "AND (r.mb_dump_version IS NULL OR row.dump_version > r.mb_dump_version) "
+            "SET r.mb_dump_version = row.dump_version",
+            rows=rows,
+        )
+
+
 async def enrich_artists_batch(tx: Any, records: list[dict[str, Any]], stats: dict[str, int]) -> list[bool]:
     """Enrich many Artists and project their supported relationships in one transaction.
 
     Relationships are gated by their own digest, `mb_relations_hash`, which is stored only once
     every supported relation was projected. A relation whose target Artist is not in the graph yet
     therefore keeps being retried on replay until it resolves, instead of being gated out by the
-    node's own digest.
+    node's own digest. Relations the digest lets through unchanged still get the record's dump
+    version stamped, so the withdrawal sweep keeps them.
     """
     outcomes = await _run_entity_batch(
         tx,
@@ -632,20 +765,27 @@ async def enrich_artists_batch(tx: Any, records: list[dict[str, Any]], stats: di
         relations=True,
     )
     relations: list[tuple[str, dict[str, Any]]] = []
+    unchanged: list[tuple[str, dict[str, Any]]] = []
     digests: dict[str, str] = {}
-    for index, (record, outcome) in enumerate(zip(records, outcomes, strict=True)):
-        if not outcome.matched or _superseded(index, records):
+    versions: dict[str, str | None] = {}
+    for record, outcome in zip(records, outcomes, strict=True):
+        if not outcome.current:
             continue
         record_relations = record.get("relations") or []
+        owner = str(record["discogs_artist_id"])
+        versions[owner] = record_dump_version(record)
         digest = payload_hash(record_relations)
         if REPLAY_GATE and outcome.stored_relations_hash == digest:
+            if versions[owner] is not None:
+                unchanged.extend((owner, relation) for relation in record_relations)
             continue
-        owner = str(record["discogs_artist_id"])
         digests[owner] = digest
         relations.extend((owner, relation) for relation in record_relations)
 
+    if unchanged:
+        await stamp_relationship_edges_batch(tx, unchanged, versions)
     if digests:
-        complete = await create_relationship_edges_batch(tx, relations, stats)
+        complete = await create_relationship_edges_batch(tx, relations, stats, versions)
         done = [{"id": owner, "hash": digest} for owner, digest in digests.items() if complete.get(owner, True)]
         if done:
             await tx.run(
@@ -653,12 +793,6 @@ async def enrich_artists_batch(tx: Any, records: list[dict[str, Any]], stats: di
                 rows=done,
             )
     return [outcome.matched for outcome in outcomes]
-
-
-def _superseded(index: int, records: list[dict[str, Any]]) -> bool:
-    """Return whether a later record in the batch targets the same Discogs artist."""
-    discogs_id = str(records[index]["discogs_artist_id"])
-    return any(str(later.get("discogs_artist_id")) == discogs_id for later in records[index + 1 :])
 
 
 def _label_row(record: dict[str, Any]) -> dict[str, Any]:
@@ -752,3 +886,129 @@ BATCH_PROJECTIONS: dict[str, BatchProjection] = {
     "release-groups": enrich_release_groups_batch,
     "releases": enrich_releases_batch,
 }
+
+
+# ── Withdrawal sweep ─────────────────────────────────────────────────────
+#
+# Run on a stream's `extraction_complete`, after every earlier delivery of the stream has settled
+# (see brainzgraphinator.sweep_withdrawn). Every record of that dump has stamped what it asserts,
+# so a node or relationship still carrying an older stamp is one the dump no longer has: its
+# MusicBrainz entity was deleted, or its link to this Discogs item was removed or re-pointed, or
+# the relation was removed. Its MusicBrainz properties, and its relationships, are withdrawn.
+#
+# Each chunk selects candidates, write-locks them (a no-op property write), then re-reads the
+# predicate under the lock before changing anything, so a write that stamps a candidate concurrently
+# (a requeued record redelivered behind the control event) either commits first and keeps it, or
+# waits for the sweep and then restores it.
+#
+# Unstamped data, written before this service stamped dump versions, counts as stale only when the
+# graph proves a whole earlier dump was stamped (`withdrawal_proven`). Otherwise the first sweep
+# after deploying this mid-dump would withdraw every node the dump enriched before the deploy.
+
+# The node label each stream enriches, and the properties it owns beyond its field list.
+WITHDRAWAL_TARGETS: dict[str, tuple[str, list[tuple[str, str]], tuple[str, ...]]] = {
+    "artists": ("Artist", ARTIST_FIELDS, ("mb_relations_hash",)),
+    "labels": ("Label", LABEL_FIELDS, ()),
+    "release-groups": ("Master", RELEASE_GROUP_FIELDS, ()),
+    "releases": ("Release", RELEASE_FIELDS, ("mb_media_families", "mb_medium_count")),
+}
+_STAMP_PROPERTIES = ("mb_hash", "mb_updated_at", "mb_dump_version")
+
+# The edge types another catalog also writes. Discogs merges its band memberships as plain
+# MEMBER_OF edges, so a MEMBER_OF this service did not create (`mb_created`) may be a Discogs
+# fact it only confirmed: withdrawing it removes the MusicBrainz claim and keeps the edge.
+SHARED_EDGE_TYPES = frozenset({"MEMBER_OF"})
+
+WITHDRAWAL_CHUNK = 1000
+
+
+def withdrawn_properties(data_type: str) -> list[str]:
+    """Every property the withdrawal sweep removes from a node of this stream."""
+    _, fields, extra = WITHDRAWAL_TARGETS[data_type]
+    return [*(prop for prop, _ in fields), *extra, *_STAMP_PROPERTIES]
+
+
+def _node_predicate(var: str, *, unstamped: bool) -> str:
+    if unstamped:
+        return f"{var}.mb_dump_version IS NULL AND ({var}.mbid IS NOT NULL OR {var}.mb_hash IS NOT NULL)"
+    return f"{var}.mb_dump_version < $version"
+
+
+def _edge_predicate(var: str, *, unstamped: bool) -> str:
+    stamp = f"{var}.mb_dump_version IS NULL" if unstamped else f"{var}.mb_dump_version < $version"
+    return f"{var}.source = 'musicbrainz' AND {stamp}"
+
+
+async def withdrawal_proven(tx: Any, data_type: str, version: str) -> bool:
+    """Report whether a node of this stream carries a stamp from a dump older than `version`.
+
+    Stamping code was then already running during an earlier dump, so it stamped every record of
+    this one, and unstamped data is stale too.
+    """
+    label = WITHDRAWAL_TARGETS[data_type][0]
+    result = await tx.run(f"MATCH (n:{label}) WHERE n.mb_dump_version < $version RETURN n.id AS id LIMIT 1", version=version)
+    return await result.single() is not None
+
+
+async def withdraw_stale_nodes(tx: Any, data_type: str, version: str, *, unstamped: bool, limit: int = WITHDRAWAL_CHUNK) -> tuple[int, int]:
+    """Withdraw one chunk of this stream's stale nodes; return (candidates, withdrawn).
+
+    A release also loses its MusicBrainz media edges, and any medium they leave orphaned.
+    """
+    label = WITHDRAWAL_TARGETS[data_type][0]
+    predicate = _node_predicate("n", unstamped=unstamped)
+    result = await tx.run(
+        f"MATCH (n:{label}) WHERE {predicate} WITH n LIMIT $limit SET n._withdraw_lock = true REMOVE n._withdraw_lock RETURN n.id AS id",
+        version=version,
+        limit=limit,
+    )
+    candidates = [row["id"] async for row in result]
+    if not candidates:
+        return 0, 0
+    result = await tx.run(f"UNWIND $ids AS id MATCH (n:{label} {{id: id}}) WHERE {predicate} RETURN n.id AS id", ids=candidates, version=version)
+    ids = [row["id"] async for row in result]
+    if ids:
+        if data_type == "releases":
+            rows = [{"discogs_id": discogs_id, "families": None, "medium_count": None, "medium_ids": []} for discogs_id in sorted(ids)]
+            await lock_media_in_order(tx, rows, [])
+            await tx.run(RELEASE_MEDIA_SUMMARY_BATCH_CYPHER, rows=rows, source=MEDIA_SOURCE)
+        removed = ", ".join(f"n.{prop}" for prop in withdrawn_properties(data_type))
+        await tx.run(f"UNWIND $ids AS id MATCH (n:{label} {{id: id}}) REMOVE {removed}", ids=ids)
+    return len(candidates), len(ids)
+
+
+async def withdraw_stale_relationships(
+    tx: Any, edge_type: str, version: str, *, unstamped: bool, limit: int = WITHDRAWAL_CHUNK
+) -> tuple[int, int, int]:
+    """Withdraw one chunk of stale artist relationships of one type; return (candidates, deleted, unclaimed).
+
+    An edge this service created is deleted. A shared-type edge it did not create, or cannot tell
+    it created (one written before `mb_created` existed), loses only the MusicBrainz claim:
+    `source` and the stamp.
+    """
+    if edge_type not in MB_RELATIONSHIP_MAP.values():
+        raise ValueError(f"{edge_type!r} is not a MusicBrainz relationship type")
+    predicate = _edge_predicate("r", unstamped=unstamped)
+    # Cypher relationship types cannot be parameters; edge_type is restricted to the map.
+    result = await tx.run(
+        f"MATCH ()-[r:{edge_type}]->() WHERE {predicate} WITH r LIMIT $limit "
+        "SET r._withdraw_lock = true REMOVE r._withdraw_lock RETURN elementId(r) AS id",
+        version=version,
+        limit=limit,
+    )
+    candidates = [row["id"] async for row in result]
+    if not candidates:
+        return 0, 0, 0
+    still_stale = f"UNWIND $ids AS id MATCH ()-[r:{edge_type}]->() WHERE elementId(r) = id AND {predicate} "
+    owned = "" if edge_type not in SHARED_EDGE_TYPES else "AND r.mb_created = true "
+    result = await tx.run(f"{still_stale}{owned}DELETE r RETURN count(*) AS n", ids=candidates, version=version)
+    deleted = int((await result.single())["n"])
+    unclaimed = 0
+    if edge_type in SHARED_EDGE_TYPES:
+        result = await tx.run(
+            f"{still_stale}AND r.mb_created IS NULL REMOVE r.source, r.mb_dump_version RETURN count(*) AS n",
+            ids=candidates,
+            version=version,
+        )
+        unclaimed = int((await result.single())["n"])
+    return len(candidates), deleted, unclaimed

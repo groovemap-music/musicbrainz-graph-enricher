@@ -63,7 +63,9 @@ shared channel. The legacy `NEO4J_BATCH_*` variables are still read for environm
 compatibility but do not alter the current per-delivery transaction model.
 
 `file_complete` and `extraction_complete` events mark an entity stream complete and schedule
-its consumer for cancellation. On process shutdown, consumers are cancelled before database
+its consumer for cancellation. `extraction_complete` first withdraws the MusicBrainz properties
+and relationships its dump no longer asserts, using the `dump_version` every write stamps (see
+[graph enrichment](docs/graph-enrichment.md#dump-versions-and-withdrawal)). On process shutdown, consumers are cancelled before database
 and broker teardown so new deliveries cannot be requeued in a hot loop. Records with a missing or
 empty `id` are rejected without requeue;
 malformed JSON and other processing errors follow the generic requeue path. Transient Neo4j failures

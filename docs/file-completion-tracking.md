@@ -2,7 +2,7 @@
 
 The `musicbrainz-ingestion` catalog-event contract carries two terminal control messages. They
 coordinate consumer lifecycle; they are not graph records and do not run an enrichment
-transaction.
+transaction. `extraction_complete` also runs the withdrawal sweep.
 
 ## `file_complete`
 
@@ -18,13 +18,20 @@ in flight during the grace period.
 
 ## `extraction_complete`
 
-An `extraction_complete` event is also terminal for the stream. The service records the stream as
-complete even if a restart or consumer recovery removed an earlier `file_complete` marker, then
-schedules cancellation and acknowledges the event. This prevents a completed stream from being
-reported as permanently stuck.
+An `extraction_complete` event is also terminal for the stream. The service:
 
-Unlike other graph consumers, this service does not delete stub nodes on
-`extraction_complete`; it only enriches already matched nodes.
+1. waits until every delivery of the stream that arrived before the event has settled;
+2. withdraws what the dump named by `version` no longer asserts: the MusicBrainz properties of
+   nodes stamped by an older dump and, for `artists`, relationships stamped by one (see
+   [dump versions and withdrawal](graph-enrichment.md#dump-versions-and-withdrawal));
+3. records the stream as complete, even if a restart or consumer recovery removed an earlier
+   `file_complete` marker, so a completed stream is not reported as permanently stuck; and
+4. schedules cancellation and acknowledges the event.
+
+If the sweep fails, the event is requeued without marking the stream complete, and the sweep runs
+again on redelivery. A `version` that is not a dump version (`YYYYMMDD` or `YYYYMMDD-HHMMSS`)
+skips the sweep with a warning. This service never deletes a node: it creates none, and withdrawal
+removes only its own properties and edges.
 
 ```mermaid
 stateDiagram-v2

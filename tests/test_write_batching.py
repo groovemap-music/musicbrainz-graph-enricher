@@ -172,7 +172,7 @@ async def test_relationship_batch_groups_by_type_and_counts_outcomes() -> None:
 
     assert complete == {"1": False}  # one relation had no target, so the artist is not fully projected
     assert tx.run.await_count == 1
-    assert tx.run.await_args.kwargs["rows"][2] == {"owner": "1", "source_id": "4", "target_id": "1"}
+    assert tx.run.await_args.kwargs["rows"][2] == {"owner": "1", "source_id": "4", "target_id": "1", "dump_version": None}
     assert stats["relationships_created"] == 2
     assert stats["relationships_updated"] == 1
     assert stats["relationships_skipped_missing_side"] == 1
