@@ -2,7 +2,10 @@
 
 `musicbrainz-graph-enricher` updates existing GrooveMap Neo4j nodes only when a MusicBrainz
 event carries the corresponding Discogs identifier. An unmatched record is acknowledged and
-counted as `entities_skipped_no_discogs_match`; it does not create a new node.
+counted as `entities_skipped_no_discogs_match`; it does not create a new node. A record whose
+dump links another MusicBrainz entity to the same Discogs node is acknowledged and counted as
+`entities_skipped_ambiguous_match`, and neither entity is linked (see
+[one Discogs id, two MusicBrainz entities](#one-discogs-id-two-musicbrainz-entities)).
 
 ## Node properties
 
@@ -36,10 +39,14 @@ Artist events may create these canonical edges:
 | artist rename | `RENAMED_TO` |
 
 Both endpoints must resolve to existing `Artist` nodes. Edges are merged idempotently and carry
-`source: 'musicbrainz'` and `mb_dump_version`, the newest dump that asserted them. An edge this
-service created also carries `mb_created: true`; one it merged onto (a Discogs `MEMBER_OF`, which
-the Discogs enricher writes without properties) does not. Backward MusicBrainz relations swap
-their endpoints before creation so the stored edge follows the canonical direction.
+`source: 'musicbrainz'`, `mb_dump_version`, the newest dump that asserted them, and `mb_owners`,
+the Discogs ids of the artists whose records asserted them in that dump (a relation usually
+appears on both its artists' records). An edge this service created also carries
+`mb_created: true`; one it merged onto (a Discogs `MEMBER_OF`, which the Discogs enricher writes
+without properties) does not. Backward MusicBrainz relations swap their endpoints before creation
+so the stored edge follows the canonical direction. A relation whose target resolves to the
+artist's own Discogs id (two MusicBrainz entities on one Discogs id, related to each other) would
+be a self-loop: it is skipped and counted as `relationships_skipped_self_reference`.
 
 ```mermaid
 flowchart TD
@@ -118,12 +125,43 @@ every node once on its next event.
   `mb_hash` never gates it. The per-message path (`NEO4J_BATCH_MODE=false`, and the replay of a
   failed batch) does not gate relationships at all, because its MERGEs are idempotent.
 - **Duplicates in one batch collapse to the newest record.** Two events for the same Discogs id in
-  one flush leave the node as in-order delivery would: the one from the newer dump wins and, from
-  the same dump, the later one. The other does not project its relations or media.
+  one flush leave the node as in-order delivery would: the one from the newer dump wins. Two from
+  the same dump are the same MusicBrainz entity delivered twice (the later one is applied), or two
+  entities, which link neither (see below). The other does not project its relations or media.
 - **Forcing a reprojection.** `MB_REPLAY_GATE=false` (read at startup) disables both gates, so every
   event rewrites its node and re-projects its relationships and media. Use it after repairing the
   graph by hand; remove it afterwards. Bumping `HASH_VERSION` does the same once, for a change in
   the projection itself.
+
+## One Discogs id, two MusicBrainz entities
+
+Nothing upstream makes the Discogs id unique: `musicbrainz-ingestion` takes the first Discogs URL
+of each MusicBrainz entity, so one dump can resolve two entities (a person and their project, two
+releases) to the same Discogs node. Keeping either one would make the graph depend on the order
+the records happen to arrive in, so **a dump that links two or more MBIDs to one node links none
+of them**, whatever the order and batching:
+
+- The node keeps its Discogs properties and loses every MusicBrainz property (`mbid`, the `mb_*`
+  fields, `mb_hash`, an artist's `mb_relations_hash`, a release's media summary and its
+  musicbrainz `ISSUED_ON` edges). It keeps `mb_dump_version`, stamped with that dump, and gains
+  `mb_ambiguous_mbids`, the sorted MBIDs that claimed it.
+- An artist's relationships that only its own records asserted in that dump are retracted: each
+  edge drops the artist from `mb_owners`, and an edge left with no owner is deleted (or, for a
+  `MEMBER_OF` this service did not create, loses only its MusicBrainz claim), exactly as the
+  withdrawal sweep would treat it. An edge another artist's record also asserted stays.
+- Every record of that dump for the node is refused, counted as
+  `entities_skipped_ambiguous_match`, and logged at warning level with all the MBIDs the first
+  time each one is seen; a replay of the same dump writes nothing.
+
+"Same dump" is judged against the node's stamp. A record from a newer dump decides again from
+scratch: it is linked, and the verdict is cleared, unless that dump also brings another MBID. A
+record with no usable version counts as one more dump of its own. The MBID briefly written by the
+first record of an ambiguous dump is removed when the second arrives, so between those two
+deliveries the node may show it. Two records for one node written in separate transactions at the
+same moment can still race on the node, as any two concurrent writes of it can.
+
+Fix the duplicate Discogs link in MusicBrainz to resolve the ambiguity: the next dump then links
+the remaining entity.
 
 ## Dump versions and withdrawal
 
@@ -150,10 +188,10 @@ asserts:
 
 | Stale (stamp older than the dump) | What happens |
 | --- | --- |
-| `Artist`, `Label`, `Master` or `Release` node | `mbid` and every `mb_*` property this service writes are removed. Discogs properties stay. |
+| `Artist`, `Label`, `Master` or `Release` node | `mbid` and every `mb_*` property this service writes (`mb_ambiguous_mbids` too) are removed. Discogs properties stay. |
 | `Release` node | Also loses its musicbrainz-sourced `ISSUED_ON` edges, and any `Medium` they leave orphaned (see [media outputs](#media-outputs)). |
 | Artist relationship it created | Deleted. Only the `artists` stream sweeps relationships. |
-| `MEMBER_OF` it did not create, or cannot tell it created | Loses `source` and `mb_dump_version` and stays, as Discogs may assert it. |
+| `MEMBER_OF` it did not create, or cannot tell it created | Loses `source`, `mb_dump_version` and `mb_owners` and stays, as Discogs may assert it. |
 
 So a MusicBrainz entity that is deleted, or whose Discogs link is removed or re-pointed, leaves no
 `mbid` behind on the old node, and a relation an editor removes is removed from the graph. A record
@@ -236,7 +274,8 @@ properties and edges are authoritative in
 ## Health counters
 
 The health response exposes `entities_enriched`, `entities_skipped_no_discogs_match`,
-`relationships_created`, `relationships_updated`, `relationships_skipped_missing_side`,
+`entities_skipped_ambiguous_match`, `relationships_created`, `relationships_updated`,
+`relationships_skipped_missing_side`, `relationships_skipped_self_reference`,
 `replays_skipped_unchanged`, `records_skipped_older`, `entities_withdrawn`, and
 `relationships_withdrawn`.
 The service merges counters into health state after a successful Neo4j transaction and before
