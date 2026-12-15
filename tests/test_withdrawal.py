@@ -127,11 +127,12 @@ async def test_the_gate_raises_the_stamp_even_when_it_skips_the_write(batch: boo
     assert "mb_dump_version" not in gated_set
     version = "row.mb_dump_version" if batch else "$mb_dump_version"
     assert f"SET a.mb_dump_version = {version}" in stamp
-    assert f"{version} > a.mb_dump_version" in stamp
+    assert "WHEN newer AND NOT ambiguous" in stamp
+    assert f"({version} IS NOT NULL AND (a.mb_dump_version IS NULL OR {version} > a.mb_dump_version)) AS newer" in query
     # An older record is refused before the digest is compared.
     assert f"({version} IS NULL OR {version} < a.mb_dump_version)) AS stale" in query
-    assert "(NOT stale AND" in query
-    assert query.endswith("changed, stale")
+    assert "(NOT stale AND NOT ambiguous AND" in query
+    assert query.endswith("changed, stale, ambiguous, held_mbid")
 
 
 async def test_a_per_message_write_carries_the_record_version() -> None:
@@ -142,8 +143,10 @@ async def test_a_per_message_write_carries_the_record_version() -> None:
 
     assert tx.calls[0][1]["mb_dump_version"] == "20261201"
     edge_query, edge_parameters = tx.calls[1]
-    assert "MERGE (a)-[r:TAUGHT]->(b) ON CREATE SET r.mb_created = true SET r.source = 'musicbrainz', r.mb_dump_version = CASE" in edge_query
+    assert "MERGE (a)-[r:TAUGHT]->(b) ON CREATE SET r.mb_created = true SET r.source = 'musicbrainz', r.mb_owners = CASE" in edge_query
+    assert ", r.mb_dump_version = CASE" in edge_query
     assert edge_parameters["dump_version"] == "20261201"
+    assert edge_parameters["owner"] == "1"
 
 
 @pytest.mark.parametrize("enrich", [_projections.enrich_artist, _projections.enrich_release])
@@ -172,7 +175,7 @@ async def test_a_batch_applies_the_newest_duplicate_not_the_last() -> None:
     newer = {"id": "mb-l", "discogs_label_id": "1", "dump_version": "20261201", "label_code": 2}
     older = {"id": "mb-l", "discogs_label_id": "1", "dump_version": "20261101", "label_code": 1}
 
-    assert await _projections.enrich_labels_batch(tx, [newer, older], stats()) == [True, True]
+    assert await _projections.enrich_labels_batch(tx, [newer, older], stats()) == [_projections.Match.ENRICHED] * 2
 
     rows = tx.calls[0][1]["rows"]
     assert [(row["idx"], row["mb_label_code"], row["mb_dump_version"]) for row in rows] == [(0, 2, "20261201")]
@@ -195,10 +198,12 @@ async def test_unchanged_relations_are_stamped_and_older_artists_skip_them() -> 
 
     await _projections.enrich_artists_batch(tx, [current, older], counters)
 
-    stamps = tx.queries("SET r.mb_dump_version = row.dump_version")
+    stamps = tx.queries("r.mb_dump_version = row.dump_version")
     assert len(stamps) == 1
     assert "MATCH (:Artist {id: row.source_id})-[r:MEMBER_OF]->(:Artist {id: row.target_id})" in stamps[0]
     assert "WHERE r.source = 'musicbrainz'" in stamps[0]
+    # The owner joins an edge another artist already stamped with this dump.
+    assert "row.dump_version = r.mb_dump_version AND NOT row.owner IN coalesce(r.mb_owners, [])" in stamps[0]
     stamp_rows = next(parameters["rows"] for query, parameters in tx.calls if query == stamps[0])
     assert stamp_rows == [{"owner": "1", "source_id": "1", "target_id": "2", "dump_version": "20261201"}]
     assert not tx.queries("MERGE (a)-[r:")  # nothing to create: the digest matched
@@ -225,7 +230,7 @@ def sweep_rules(*, proven: bool, nodes: list[str], edges: list[str], node_type: 
         (f"MATCH (n:{node_type}) WHERE", take(pending_nodes)),
         (f"UNWIND $ids AS id MATCH (n:{node_type} {{id: id}}) WHERE", lambda p: [{"id": item} for item in p["ids"]]),
         ("DELETE r RETURN count(*)", lambda p: [{"n": len(p["ids"])}]),
-        ("REMOVE r.source, r.mb_dump_version RETURN count(*)", [{"n": 0}]),
+        ("REMOVE r.source, r.mb_dump_version, r.mb_owners RETURN count(*)", [{"n": 0}]),
         ("MATCH ()-[r:MEMBER_OF]->() WHERE", take(pending_edges)),
     ]
 

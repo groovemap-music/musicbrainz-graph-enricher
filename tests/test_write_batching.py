@@ -145,7 +145,7 @@ async def test_releases_batch_projects_media_once_for_the_batch() -> None:
 
     flags = await _projections.enrich_releases_batch(tx, records, stats)
 
-    assert flags == [True, True, False]
+    assert flags == [_projections.Match.ENRICHED, _projections.Match.ENRICHED, _projections.Match.NO_DISCOGS_MATCH]
     # Entity SET, then the family and medium locks in global order, then summary and edges.
     assert tx.run.await_count == 5
     assert [call.args[0] for call in tx.run.await_args_list[1:3]] == [_projections.LOCK_MEDIA_FAMILIES_CYPHER, _projections.LOCK_MEDIA_MEDIUMS_CYPHER]
@@ -235,8 +235,8 @@ async def test_unchanged_replay_writes_no_relationships_or_media() -> None:
     stats = dict.fromkeys(service.enrichment_stats, 0)
     release = {"id": "r", "discogs_release_id": 3, "media": {"items": [{"medium": "cd", "family": "optical", "qty": 1}]}}
 
-    assert await _projections.enrich_artists_batch(tx, [artist], stats) == [True]
-    assert await _projections.enrich_releases_batch(tx, [release], stats) == [True]
+    assert await _projections.enrich_artists_batch(tx, [artist], stats) == [_projections.Match.ENRICHED]
+    assert await _projections.enrich_releases_batch(tx, [release], stats) == [_projections.Match.ENRICHED]
 
     assert tx.run.await_count == 2  # the gated SETs only: no relationship or media statements
     assert stats["replays_skipped_unchanged"] == 2

@@ -172,9 +172,11 @@ _stats_thread_lock = threading.Lock()
 enrichment_stats = {
     "entities_enriched": 0,
     "entities_skipped_no_discogs_match": 0,
+    "entities_skipped_ambiguous_match": 0,
     "relationships_created": 0,
     "relationships_updated": 0,
     "relationships_skipped_missing_side": 0,
+    "relationships_skipped_self_reference": 0,
     "replays_skipped_unchanged": 0,
     "records_skipped_older": 0,
     "entities_withdrawn": 0,
@@ -921,7 +923,7 @@ class _PendingWrite:
 
     __slots__ = ("future", "record", "span")
 
-    def __init__(self, record: dict[str, Any], span: Any, future: asyncio.Future[bool]) -> None:
+    def __init__(self, record: dict[str, Any], span: Any, future: asyncio.Future[_projections.Match]) -> None:
         self.record = record
         self.span = span
         self.future = future
@@ -931,7 +933,7 @@ class WriteBatcher:
     """Coalesce concurrent deliveries of one data type into UNWIND transactions.
 
     Each caller keeps its own delivery and settles it from its own result: ``submit`` resolves
-    to whether that record matched a Discogs node, or raises what a single-record write would
+    to whether that record enriched a Discogs node, or raises what a single-record write would
     have raised. A transient outage fails every member (each is then requeued by the delivery
     classifier). Any other batch failure is replayed record by record in separate transactions,
     so one poison record is rejected alone instead of taking its neighbours with it.
@@ -953,7 +955,7 @@ class WriteBatcher:
             # A new event loop (tests, restart) cannot resume the old loop's timer or tasks.
             self.loop, self.pending, self.timer, self.flushes = loop, [], None, set()
             self.commit_lock = asyncio.Lock()
-        future: asyncio.Future[bool] = loop.create_future()
+        future: asyncio.Future[_projections.Match] = loop.create_future()
         self.pending.append(_PendingWrite(record, _delivery_span.get(), future))
         if len(self.pending) >= BATCH_SIZE:
             self._flush_now()
@@ -963,9 +965,9 @@ class WriteBatcher:
             # Linger restarts on every arrival so a steady stream coalesces fully.
             self.timer.cancel()
             self.timer = loop.call_later(BATCH_LINGER, self._flush_now)
-        matched = await future
-        stats["entities_enriched" if matched else "entities_skipped_no_discogs_match"] += 1
-        return matched
+        match = await future
+        stats[match.value] = stats.get(match.value, 0) + 1
+        return match is _projections.Match.ENRICHED
 
     def _flush_now(self) -> None:
         if self.timer is not None:
@@ -1005,9 +1007,9 @@ class WriteBatcher:
         else:
             flags, batch_stats = stats
             await _merge_global_stats(batch_stats, entity_keys=False)
-            for item, matched in zip(batch, flags, strict=True):
+            for item, match in zip(batch, flags, strict=True):
                 if not item.future.done():
-                    item.future.set_result(matched)
+                    item.future.set_result(match)
 
     def _commit_guard(self) -> Any:
         return self.commit_lock if SERIALIZE_FLUSHES else contextlib.nullcontext()
@@ -1018,12 +1020,12 @@ class WriteBatcher:
             if not item.future.done():
                 item.future.set_exception(error)
 
-    async def _commit(self, batch: list[_PendingWrite]) -> tuple[list[bool], dict[str, int]]:
+    async def _commit(self, batch: list[_PendingWrite]) -> tuple[list[_projections.Match], dict[str, int]]:
         if graph is None:
             raise RuntimeError("Neo4j driver not initialized")
         batch_projection = _projections.BATCH_PROJECTIONS[self.data_type]
         records = [item.record for item in batch]
-        outcome: tuple[list[bool], dict[str, int]] = ([], {})
+        outcome: tuple[list[_projections.Match], dict[str, int]] = ([], {})
 
         # `flush neo4j {entity}` opens OUTSIDE graph.session(...) so the driver wrapper's own
         # `session neo4j` CLIENT span nests inside it rather than around it. The flush *metric*
@@ -1065,10 +1067,18 @@ class WriteBatcher:
                 await session.execute_write(tx_fn)
             await _merge_global_stats(stats, entity_keys=False)
             if not item.future.done():
-                item.future.set_result(stats["entities_enriched"] > 0)
+                item.future.set_result(_replayed_match(stats))
         except Exception as error:
             if not item.future.done():
                 item.future.set_exception(error)
+
+
+def _replayed_match(stats: dict[str, int]) -> _projections.Match:
+    """The outcome of a record written alone, read from the counters its write incremented."""
+    for match in (_projections.Match.ENRICHED, _projections.Match.AMBIGUOUS):
+        if stats.get(match.value, 0) > 0:
+            return match
+    return _projections.Match.NO_DISCOGS_MATCH
 
 
 async def _merge_global_stats(local_stats: dict[str, int], *, entity_keys: bool = True) -> None:
@@ -1171,6 +1181,7 @@ def make_message_handler(data_type: str, enrich_fn: _projections.Projection) -> 
                 local_stats: dict[str, int] = {
                     "entities_enriched": 0,
                     "entities_skipped_no_discogs_match": 0,
+                    "entities_skipped_ambiguous_match": 0,
                     "relationships_created": 0,
                     "relationships_updated": 0,
                     "relationships_skipped_missing_side": 0,
@@ -1187,9 +1198,10 @@ def make_message_handler(data_type: str, enrich_fn: _projections.Projection) -> 
                 # concurrent handlers from corrupting the shared dict
                 await _merge_global_stats(local_stats)
 
-                # entities_enriched vs. entities_skipped_no_discogs_match is exactly the
-                # per-message enrich_fn outcome (see enrich_artist/label/release/release_group):
-                # a record with no Discogs match is deliberately skipped, not an error.
+                # entities_enriched vs. entities_skipped_no_discogs_match / _ambiguous_match is
+                # exactly the per-message enrich_fn outcome (see enrich_artist/label/release/
+                # release_group): a record with no Discogs match, or one of several MusicBrainz
+                # entities its dump links to one Discogs id, is deliberately skipped, not an error.
                 outcome = "processed" if local_stats["entities_enriched"] > 0 else "skipped"
                 return DeliveryResult(Settlement.ACK, outcome)
             except (ServiceUnavailable, SessionExpired, DatabaseUnavailableError) as e:
