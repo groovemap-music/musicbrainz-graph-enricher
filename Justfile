@@ -75,7 +75,9 @@ coverage: test
 build:
     uv build --out-dir dist --clear
 
-install-check: build
+# Installs the image's exact inputs (hashed lock export + staged first-party wheels) into a throwaway
+# venv and fails if it differs from uv.lock by one version.
+install-check:
     bash scripts/install-check.sh
 
 license-check:
