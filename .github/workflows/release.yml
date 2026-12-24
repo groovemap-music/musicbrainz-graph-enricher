@@ -18,9 +18,10 @@ jobs:
       setup-command: just setup
       check-command: just check
       release-command: just release-dry-run
+      # The image is the release. The wheel and sdist are not attached: both require
+      # groovemap-runtime, which is a git source and not on any index, so neither installs on
+      # its own (tests/test_release_artifacts.py).
       artifact-path: |
-        dist/*.whl
-        dist/*.tar.gz
         dist/provenance.json
       publish-image: true
       platforms: linux/amd64,linux/arm64

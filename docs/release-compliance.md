@@ -21,8 +21,19 @@ from a hashed export of `uv.lock`, installed as prebuilt wheels only, and the tw
 image build fetches no build backend. It then
 verifies the installed service import and the numeric non-root runtime identity, and `just
 image-deps-check` verifies that the image holds exactly the distributions `uv.lock` pins. `just
-release-dry-run` produces local checksums, an SBOM, third-party notices, and provenance without
-creating a tag, upload, release, or repository setting.
+install-check` (part of `just check`, no Docker needed) runs the Dockerfile's install commands on the
+same staged inputs in a throwaway venv, runs `uv pip check` and the service import, and fails if the
+venv differs from `uv.lock` by a single version; `tests/test_dockerfile_contract.py` keeps its commands
+identical to the Dockerfile's. `just release-dry-run` produces local checksums, an SBOM, third-party
+notices, and provenance without creating a tag, upload, release, or repository setting.
+
+The release is the image. The workflow attaches and attests only `dist/provenance.json` (the tagged
+commit, the `Dockerfile` and `uv.lock` digests, and the pinned `groovemap-runtime` revision) with the
+checksums, SBOM, and notices. It attaches no wheel or sdist: both require `groovemap-runtime`, which
+`[tool.uv.sources]` takes from a git commit and no index serves, so neither installs on its own.
+`tests/test_release_artifacts.py` fails if `artifact-path` names a Python distribution while any runtime
+dependency still comes from a non-index source. Attaching the wheel again needs `groovemap-runtime`
+published to an index first, which is an operator decision.
 
 The thin workflow callers pin `groovemap-music/automation` as `@<forty-character commit SHA> # vX.Y.Z`,
 for example `@8e00573c94eac5e4f9a5cad6b989b51f6572fde5 # v0.1.0`. The SHA is the commit that the
