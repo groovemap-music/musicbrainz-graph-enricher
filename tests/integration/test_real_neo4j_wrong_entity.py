@@ -134,7 +134,8 @@ async def snapshot(driver: AsyncDriver) -> dict[str, Any]:
     def kept(props: dict[str, Any]) -> dict[str, Any]:
         return {name: value for name, value in props.items() if name != "mb_updated_at"}
 
-    nodes = await run(driver, "MATCH (n) RETURN labels(n)[0] AS label, properties(n) AS p")
+    # The enricher's own per-stream bookkeeping (see _projections.CONTRACT_STATE_LABEL) is not catalog data.
+    nodes = await run(driver, f"MATCH (n) WHERE NOT n:{service._projections.CONTRACT_STATE_LABEL} RETURN labels(n)[0] AS label, properties(n) AS p")
     edges = await run(driver, "MATCH (a)-[r]->(b) RETURN properties(a) AS a, type(r) AS t, properties(b) AS b, properties(r) AS p")
     return {
         "nodes": {(row["label"], key(row["p"])): kept(row["p"]) for row in nodes},
@@ -184,7 +185,7 @@ def artist(mbid: str, discogs_id: str | None, version: str, *relations: dict[str
 
 
 def relation(kind: str, target: str, direction: str = "forward") -> dict[str, Any]:
-    return {"type": kind, "target_discogs_artist_id": target, "direction": direction}
+    return {"type": kind, "target_type": "artist", "target_discogs_artist_id": target, "direction": direction}
 
 
 def mb_edge(version: str, *owners: str) -> dict[str, Any]:

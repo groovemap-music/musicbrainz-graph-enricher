@@ -73,7 +73,7 @@ def messages(**overrides: Any) -> list[tuple[Any, Delivery]]:
         "id": "mb-a1",
         "discogs_artist_id": "a1",
         "type": "Group",
-        "relations": [{"type": "member of band", "target_discogs_artist_id": "a2"}],
+        "relations": [{"type": "member of band", "target_type": "artist", "target_discogs_artist_id": "a2", "direction": "forward"}],
     }
     release = {
         "id": "mb-r1",
@@ -88,7 +88,7 @@ def messages(**overrides: Any) -> list[tuple[Any, Delivery]]:
         (service.on_label_message, Delivery({"id": "mb-l1", "discogs_label_id": "l1", "label_code": 7})),
         (service.on_release_group_message, Delivery({"id": "mb-m1", "discogs_master_id": "m1"})),
         (service.on_release_message, Delivery(release)),
-        (service.on_artist_message, Delivery({"id": "mb-x", "discogs_artist_id": "unmatched"})),
+        (service.on_artist_message, Delivery({"id": "mb-x", "discogs_artist_id": "unmatched", "relations": []})),
     ]
 
 
@@ -130,7 +130,10 @@ async def test_a_changed_payload_is_written_with_its_relationships_and_media(neo
     await asyncio.sleep(0.01)
 
     changed = messages(
-        artist={"type": "Person", "relations": [{"type": "teacher", "target_discogs_artist_id": "a2"}]},
+        artist={
+            "type": "Person",
+            "relations": [{"type": "teacher", "target_type": "artist", "target_discogs_artist_id": "a2", "direction": "forward"}],
+        },
         release={"media": {"items": [{"medium": "dvd", "family": "optical", "qty": 2}]}},
     )
     await deliver(neo4j_driver, batched, changed)
@@ -205,7 +208,11 @@ async def test_duplicate_releases_in_one_batch_keep_only_the_last_media(neo4j_dr
 @pytest.mark.asyncio
 @pytest.mark.parametrize("batched", [True, False], ids=["batched", "per-message"])
 async def test_relation_to_a_missing_target_is_retried_until_it_resolves(neo4j_driver: AsyncDriver, batched: bool) -> None:
-    artist = {"id": "mb-a1", "discogs_artist_id": "a1", "relations": [{"type": "teacher", "target_discogs_artist_id": "late"}]}
+    artist = {
+        "id": "mb-a1",
+        "discogs_artist_id": "a1",
+        "relations": [{"type": "teacher", "target_type": "artist", "target_discogs_artist_id": "late", "direction": "forward"}],
+    }
 
     def work() -> list[tuple[Any, Delivery]]:
         return [(service.on_artist_message, Delivery(dict(artist)))]

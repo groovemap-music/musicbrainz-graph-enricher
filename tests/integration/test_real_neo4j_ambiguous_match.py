@@ -33,9 +33,9 @@ PERSON = {
     "discogs_artist_id": "7",
     "type": "Person",
     "relations": [
-        {"type": "member of band", "target_discogs_artist_id": "8", "direction": "forward"},
+        {"type": "member of band", "target_type": "artist", "target_discogs_artist_id": "8", "direction": "forward"},
         # The project is the other entity on Discogs 7: projecting this would be a self-loop.
-        {"type": "member of band", "target_discogs_artist_id": "7", "direction": "forward"},
+        {"type": "member of band", "target_type": "artist", "target_discogs_artist_id": "7", "direction": "forward"},
     ],
 }
 PROJECT = {
@@ -43,8 +43,8 @@ PROJECT = {
     "discogs_artist_id": "7",
     "type": "Group",
     "relations": [
-        {"type": "founder", "target_discogs_artist_id": "9", "direction": "forward"},
-        {"type": "member of band", "target_discogs_artist_id": "7", "direction": "backward"},
+        {"type": "founder", "target_type": "artist", "target_discogs_artist_id": "9", "direction": "forward"},
+        {"type": "member of band", "target_type": "artist", "target_discogs_artist_id": "7", "direction": "backward"},
     ],
 }
 # Discogs 8's own record asserts the same membership as the person, from its side.
@@ -52,7 +52,7 @@ BAND = {
     "id": "mbid-BAND",
     "discogs_artist_id": "8",
     "type": "Group",
-    "relations": [{"type": "member of band", "target_discogs_artist_id": "7", "direction": "backward"}],
+    "relations": [{"type": "member of band", "target_type": "artist", "target_discogs_artist_id": "7", "direction": "backward"}],
 }
 
 

@@ -1,0 +1,63 @@
+{
+  "aliases": [],
+  "area": "London",
+  "begin_area": "Liverpool",
+  "disambiguation": "",
+  "discogs_artist_id": 108713,
+  "end_area": null,
+  "external_links": [
+    {
+      "service": "wikipedia",
+      "url": "https://en.wikipedia.org/wiki/Contract_Artist"
+    }
+  ],
+  "gender": null,
+  "id": "contract-musicbrainz-artists",
+  "life_span": {
+    "begin": "1960",
+    "end": "1970",
+    "ended": true
+  },
+  "mb_type": "Group",
+  "name": "Contract Artist",
+  "relations": [
+    {
+      "attributes": [
+        "guitar"
+      ],
+      "begin_date": "1960",
+      "direction": "backward",
+      "end_date": null,
+      "ended": false,
+      "target_discogs_artist_id": 1103,
+      "target_mbid": "c4a79b2a-4b1f-4d29-9b5b-1b8d5d5a2b01",
+      "target_type": "artist",
+      "type": "member of band"
+    },
+    {
+      "attributes": [],
+      "begin_date": null,
+      "direction": "forward",
+      "end_date": null,
+      "ended": false,
+      "target_discogs_artist_id": null,
+      "target_mbid": "0bd8a2c1-8f43-4c9b-a1b1-6f3d3e2b9c02",
+      "target_type": "artist",
+      "type": "collaboration"
+    },
+    {
+      "attributes": [],
+      "begin_date": null,
+      "direction": "forward",
+      "end_date": null,
+      "ended": false,
+      "target_mbid": "c029628b-6633-439e-bcee-ed02e8a793c8",
+      "target_type": "label",
+      "type": "recording contract"
+    }
+  ],
+  "sha256": "",
+  "sort_name": "Artist, Contract",
+  "tags": [],
+  "type": "data"
+}

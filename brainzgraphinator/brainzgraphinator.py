@@ -44,6 +44,7 @@ from brainzgraphinator import _projections
 from brainzgraphinator._queue_lifecycle import declare_stream_queue
 from brainzgraphinator.catalog_contract import ENTITY_TYPES as MUSICBRAINZ_DATA_TYPES
 from brainzgraphinator.config import BrainzgraphinatorConfig
+from brainzgraphinator.match_keys import CONTRACT_VIOLATION, missing_match_keys
 from brainzgraphinator.queue_names import (
     queue_name as catalog_queue_name,
 )
@@ -92,6 +93,22 @@ last_message_time = {
     "releases": 0.0,
 }
 completed_files: set[str] = set()  # Track which files have completed processing
+# Records dead-lettered because they lack a key the enricher matches on (see match_keys). A
+# missing key would otherwise read as "no Discogs match", so a renamed producer field would look
+# like a dump that links nothing. `contract_violations` counts them since this process started.
+contract_violations = {"artists": 0, "labels": 0, "release-groups": 0, "releases": 0}
+# The streams whose withdrawal sweep is blocked by a violation: a mirror of the persisted
+# (:MusicBrainzEnricherState) nodes (see _projections), loaded at startup and kept in step with
+# every write, so health reads the persisted flag without a query and stays unhealthy across a
+# restart. Cleared only when a newer dump of the stream completes with no violation.
+contract_blocked_streams: set[str] = set()
+# (stream, dump version) pairs this process has already persisted since the stream's last
+# extraction_complete, so a rename costs one state write per dump rather than one per record.
+_violation_persisted: set[tuple[str, str | None]] = set()
+# Violations counted but not yet persisted (the write failed): flushed before the stream's next
+# extraction_complete is decided, so a record retried behind its own signal cannot be missed.
+_pending_violations: dict[str, set[str | None]] = {}
+_contract_state_lock: asyncio.Lock | None = None
 
 # Paces every requeue, because nothing else does: RabbitMQ 4.3.5 and 4.4.0 do not spend
 # x-delivery-limit on nack(requeue=True). A paced requeue earns common.run_delivery's budget
@@ -192,6 +209,7 @@ enrichment_stats = {
     "records_skipped_older": 0,
     "entities_withdrawn": 0,
     "relationships_withdrawn": 0,
+    "contract_violations": 0,
 }
 
 # Deliveries of each stream that have started and not yet settled. extraction_complete waits for
@@ -587,6 +605,10 @@ def get_health_data() -> dict[str, Any]:
     if is_stuck:
         active_task = "STUCK - consumers died, awaiting recovery"
 
+    violation_types = _contract_violation_types()
+    if violation_types and not is_stuck:
+        active_task = "CONTRACT VIOLATION - records missing match keys were dead-lettered; withdrawal sweep blocked"
+
     neo4j_circuit = _neo4j_circuit_state()
 
     if neo4j_circuit is CircuitState.OPEN:
@@ -596,7 +618,7 @@ def get_health_data() -> dict[str, Any]:
     elif not startup_complete:
         status = "starting"
         active_task = startup_task
-    elif graph is None or is_stuck or consumer_recovery_requested:
+    elif graph is None or is_stuck or consumer_recovery_requested or violation_types:
         status = "unhealthy"
     else:
         status = "healthy"
@@ -609,6 +631,8 @@ def get_health_data() -> dict[str, Any]:
         "last_message_time": last_message_time.copy(),
         "active_consumers": list(consumer_tags.keys()),
         "consumer_alarm_types": alarm_types,
+        "contract_violation_types": violation_types,
+        "contract_violations": _contract_violations_snapshot(),
         "neo4j_circuit": None if neo4j_circuit is None else neo4j_circuit.value,
         "completed_files": list(completed_files),
         "enrichment_stats": _get_enrichment_stats_snapshot(),
@@ -642,6 +666,93 @@ async def neo4j_health_probe() -> None:
         except Exception as e:
             circuit = _neo4j_circuit_state()
             logger.warning("⚠️ Neo4j health probe failed", error=str(e), circuit=None if circuit is None else circuit.value)
+
+
+def _contract_violations_snapshot() -> dict[str, int]:
+    """Thread-safe copy of the per-type contract-violation counts."""
+    with _stats_thread_lock:
+        return contract_violations.copy()
+
+
+def _contract_violation_types() -> list[str]:
+    """Data types whose withdrawal sweep is blocked by a persisted contract violation."""
+    with _stats_thread_lock:
+        return sorted(contract_blocked_streams)
+
+
+def _contract_lock() -> asyncio.Lock:
+    global _contract_state_lock
+    if _contract_state_lock is None:
+        _contract_state_lock = asyncio.Lock()
+    return _contract_state_lock
+
+
+async def _contract_state_write(step: Any) -> Any:
+    """Run one contract-state step in its own write transaction and return its value."""
+    if graph is None:
+        raise RuntimeError("Neo4j driver not initialized")
+    value: Any = None
+    async with graph.session(database="neo4j") as session:
+
+        async def tx_fn(tx: Any) -> bool:
+            nonlocal value
+            value = await step(tx)
+            return True
+
+        await session.execute_write(tx_fn)
+    return value
+
+
+async def persist_contract_violation(data_type: str, version: str | None) -> None:
+    """Persist that `data_type` dead-lettered a record of dump `version` (None when unknown).
+
+    Runs before the delivery is rejected: if the write fails, the delivery is retried, and the
+    violation stays pending in memory until the stream's next extraction_complete flushes it.
+    Serialized in-process, so concurrent violations do not race the node's MERGE.
+    """
+    async with _contract_lock():
+        if (data_type, version) in _violation_persisted:
+            return
+        _pending_violations.setdefault(data_type, set()).add(version)
+        with _stats_thread_lock:
+            contract_blocked_streams.add(data_type)
+        await _flush_pending_violations(data_type)
+
+
+async def _flush_pending_violations(data_type: str) -> None:
+    """Write this stream's pending violations; the caller holds the contract lock. Raises on failure."""
+    pending = _pending_violations.get(data_type, set())
+    for version in sorted(pending, key=lambda value: value or ""):
+        await _contract_state_write(lambda tx, version=version: _projections.flag_contract_violation(tx, data_type, version))
+        pending.discard(version)
+        _violation_persisted.add((data_type, version))
+
+
+def _forget_persisted_violations(data_type: str) -> None:
+    for key in [key for key in _violation_persisted if key[0] == data_type]:
+        _violation_persisted.discard(key)
+
+
+async def load_contract_state() -> list[str]:
+    """Read the persisted contract-violation state into the health mirror (startup)."""
+    streams = list(await _contract_state_write(_projections.blocked_streams) or [])
+    with _stats_thread_lock:
+        contract_blocked_streams.clear()
+        contract_blocked_streams.update(streams)
+    if streams:
+        logger.error("❌ Withdrawal sweeps are blocked by catalog-event contract violations", streams=streams)
+    return streams
+
+
+async def _count_contract_violation(data_type: str) -> None:
+    """Count one contract violation, per type and in enrichment_stats, under the stats locks."""
+    global _stats_lock
+    if _stats_lock is None:
+        _stats_lock = asyncio.Lock()
+    async with _stats_lock:
+        with _stats_thread_lock:
+            contract_violations[data_type] = contract_violations.get(data_type, 0) + 1
+            enrichment_stats["contract_violations"] += 1
 
 
 def _get_enrichment_stats_snapshot() -> dict[str, int]:
@@ -904,6 +1015,12 @@ async def sweep_withdrawn(data_type: str, version: Any) -> None:
     are deleted respectively (a shared MEMBER_OF only loses the MusicBrainz claim). Unstamped data
     is included once the graph proves an earlier dump was stamped. A version that is not a dump
     version orders nothing, so the sweep is skipped.
+
+    A stream whose dump dead-lettered a record for a missing match key is not swept either: that
+    record's node was never stamped by this dump, so the sweep would withdraw data the dump still
+    has, under a producer field rename every node of the stream. The decision reads the persisted
+    state (see `_projections.gate_withdrawal`), so a restart in between does not lift it. The sweep
+    stays blocked until a newer dump completes with no violation; that dump sweeps and clears it.
     """
     dump_version = _projections.dump_version_of(version)
     if dump_version is None:
@@ -912,6 +1029,23 @@ async def sweep_withdrawn(data_type: str, version: Any) -> None:
     if graph is None:
         raise RuntimeError("Neo4j driver not initialized")
     await _settle_earlier_deliveries(data_type)
+    # After the earlier deliveries settled, so a violation of this dump still in flight is persisted.
+    # A violation whose write failed is flushed first; if it still fails, this signal is retried.
+    async with _contract_lock():
+        await _flush_pending_violations(data_type)
+        gate = await _contract_state_write(lambda tx: _projections.gate_withdrawal(tx, data_type, dump_version))
+        _forget_persisted_violations(data_type)  # the gate closed them; later ones are written again
+    if gate is _projections.SweepGate.SKIP_STALE:
+        logger.warning("⚠️ Skipping the withdrawal sweep: a newer extraction_complete was already handled", data_type=data_type, version=dump_version)
+        return
+    if gate in _projections.SKIPPED_GATES:
+        logger.error(
+            "❌ Skipping the withdrawal sweep: records of this stream were dead-lettered for missing match keys",
+            data_type=data_type,
+            version=dump_version,
+            reason=gate.value,
+        )
+        return
 
     proven = False
     async with graph.session(database="neo4j") as session:
@@ -945,6 +1079,13 @@ async def sweep_withdrawn(data_type: str, version: Any) -> None:
         withdrawn += count
 
     await _merge_global_stats({"entities_withdrawn": withdrawn, "relationships_withdrawn": deleted + unclaimed})
+    if gate is _projections.SweepGate.SWEEP_AND_CLEAR:
+        async with _contract_lock():
+            cleared = await _contract_state_write(lambda tx: _projections.lift_contract_block(tx, data_type))
+            if cleared:
+                with _stats_thread_lock:
+                    contract_blocked_streams.discard(data_type)
+        logger.info("✅ A clean dump lifted the stream's contract-violation block", data_type=data_type, version=dump_version, cleared=cleared)
     logger.info(
         "🧹 Withdrew MusicBrainz data the dump no longer has",
         data_type=data_type,
@@ -1255,6 +1396,22 @@ def make_message_handler(data_type: str, enrich_fn: _projections.Projection) -> 
                 if not data_id:
                     logger.warning("⚠️ Nacking record with empty mbid/id", data_type=data_type)
                     return DeliveryResult(Settlement.REJECT, "failed", "ValidationError")
+
+                # A record without a key the enricher matches on would be acked as unmatched,
+                # so a producer that renamed the key would look like a dump linking nothing.
+                # Null is a real "no cross-reference"; absence is a contract violation.
+                missing = missing_match_keys(data_type, body)
+                if missing:
+                    await persist_contract_violation(data_type, _projections.record_dump_version(body))
+                    await _count_contract_violation(data_type)
+                    logger.error(
+                        "❌ Dead-lettering record missing catalog-event match keys",
+                        data_type=data_type,
+                        mbid=data_id,
+                        missing_keys=missing[:10],
+                        missing_count=len(missing),
+                    )
+                    return DeliveryResult(Settlement.REJECT, "failed", CONTRACT_VIOLATION)
 
                 if graph is None:
                     raise RuntimeError("Neo4j driver not initialized")
@@ -1623,6 +1780,14 @@ async def main() -> int:
         await split_shared_memberships()
     except Exception as e:
         logger.error("❌ Failed to split memberships shared with Discogs", error=str(e))
+        shutdown_telemetry()
+        return EXIT_STARTUP_FAILED
+
+    # Health reports a persisted contract violation from the first answer after a restart.
+    try:
+        await load_contract_state()
+    except Exception as e:
+        logger.error("❌ Failed to read the contract-violation state", error=str(e))
         shutdown_telemetry()
         return EXIT_STARTUP_FAILED
 

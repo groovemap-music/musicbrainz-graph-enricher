@@ -98,10 +98,15 @@ def messages() -> list[tuple[Any, Delivery]]:
                         "discogs_artist_id": f"a{i}" if i % 10 else None,
                         "type": "Person",
                         "relations": [
-                            {"type": "member of band", "target_discogs_artist_id": f"a{(i + 1) % COUNT}", "direction": "forward"},
-                            {"type": "teacher", "target_discogs_artist_id": f"a{(i + 2) % COUNT}", "direction": "backward"},
-                            {"type": "collaboration", "target_discogs_artist_id": "missing"},
-                            {"type": "unsupported"},
+                            {
+                                "type": "member of band",
+                                "target_type": "artist",
+                                "target_discogs_artist_id": f"a{(i + 1) % COUNT}",
+                                "direction": "forward",
+                            },
+                            {"type": "teacher", "target_type": "artist", "target_discogs_artist_id": f"a{(i + 2) % COUNT}", "direction": "backward"},
+                            {"type": "collaboration", "target_type": "artist", "target_discogs_artist_id": "missing", "direction": "forward"},
+                            {"type": "unsupported", "target_type": "label", "direction": "forward"},
                         ],
                     }
                 ),
@@ -220,7 +225,7 @@ async def test_poison_record_fails_alone(neo4j_driver: AsyncDriver) -> None:
 @pytest.mark.asyncio
 async def test_transient_outage_requeues_every_member() -> None:
     unavailable = AsyncGraphDatabase.driver("bolt://127.0.0.1:1", auth=("neo4j", "disposable"), connection_timeout=0.1, max_transaction_retry_time=0)
-    deliveries = [Delivery({"id": f"mb-a{i}", "discogs_artist_id": f"a{i}"}) for i in range(5)]
+    deliveries = [Delivery({"id": f"mb-a{i}", "discogs_artist_id": f"a{i}", "relations": []}) for i in range(5)]
     try:
         with patch.object(service, "outage_backoff", OutageBackoff("integration", initial_delay=0, max_delay=0)):
             results = await deliver(True, [(service.on_artist_message, d) for d in deliveries], unavailable)  # type: ignore[arg-type]
