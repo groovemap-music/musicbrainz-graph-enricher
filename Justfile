@@ -108,3 +108,8 @@ bump:
 
 release-dry-run: check
     bash scripts/release-dry-run.sh
+
+# Seeds two Artist nodes and publishes one fixture event against throwaway local containers.
+# Pulls no images; see scripts/demo.sh for the image overrides.
+demo:
+    bash scripts/demo.sh
