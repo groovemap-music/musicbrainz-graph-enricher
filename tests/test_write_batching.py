@@ -9,7 +9,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from common import Settlement
 from meteorjson import dumps
-from neo4j.exceptions import ServiceUnavailable
+from neo4j.exceptions import Neo4jError, ServiceUnavailable
 
 import brainzgraphinator.brainzgraphinator as service
 from brainzgraphinator import _projections
@@ -130,6 +130,47 @@ async def test_poison_record_is_replayed_alone() -> None:
     assert [r.settlement for r in results] == [Settlement.ACK, Settlement.REQUEUE, Settlement.ACK]
     assert [len(rows) for rows in calls] == [3, 1, 1, 1]
     assert deliveries[1].settlements == [("nack", True)]
+
+
+async def test_a_record_neo4j_rejects_is_dead_lettered_once_and_its_neighbours_still_write() -> None:
+    """Neo4j's rejection of one row fails the UNWIND; the replay writes the rest and rejects only it.
+
+    The poison record is dead-lettered on this first delivery, so no later batch replays for it.
+    """
+    calls: list[list[dict[str, Any]]] = []
+    written: list[str] = []
+
+    def rejected() -> Neo4jError:
+        return Neo4jError._hydrate_neo4j(code="Neo.ClientError.Statement.TypeError", message="Property values can only be of primitive types")
+
+    async def run(_query: str, **parameters: Any) -> Rows:
+        if "rows" in parameters:
+            calls.append(parameters["rows"])
+            raise rejected()
+        calls.append([parameters])
+        if parameters["discogs_id"] == "2":
+            raise rejected()
+        written.append(parameters["discogs_id"])
+        return Rows([{"matched_id": parameters["discogs_id"]}])
+
+    tx = AsyncMock()
+    tx.run.side_effect = run
+    deliveries = [Delivery({"id": f"mb{i}", "discogs_label_id": str(i)}) for i in (1, 2, 3)]
+    wait = AsyncMock()
+
+    with patch.object(service, "graph", graph_with(tx)), patch.object(service.outage_backoff, "wait", wait):
+        results = await asyncio.gather(*(service.on_label_message(d) for d in deliveries))
+
+    assert [(r.settlement, r.outcome) for r in results] == [
+        (Settlement.ACK, "processed"),
+        (Settlement.REJECT, "deterministic"),
+        (Settlement.ACK, "processed"),
+    ]
+    assert results[1].error_type == "CypherTypeError"
+    assert [len(rows) for rows in calls] == [3, 1, 1, 1]
+    assert written == ["1", "3"]
+    assert [d.settlements for d in deliveries] == [[("ack", None)], [("nack", False)], [("ack", None)]]
+    wait.assert_not_awaited()
 
 
 async def test_releases_batch_projects_media_once_for_the_batch() -> None:
