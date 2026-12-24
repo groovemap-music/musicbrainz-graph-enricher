@@ -211,7 +211,7 @@ async def test_relationship_batch_groups_by_type_and_counts_outcomes() -> None:
 
     complete = await _projections.create_relationship_edges_batch(tx, relations, stats)
 
-    assert complete == {"1": False}  # one relation had no target, so the artist is not fully projected
+    assert complete == {"1": True}  # all three writable relations matched; the null target cannot be written
     assert tx.run.await_count == 1
     assert tx.run.await_args.kwargs["rows"][2] == {"owner": "1", "source_id": "4", "target_id": "1", "dump_version": None}
     assert stats["relationships_created"] == 2
@@ -310,3 +310,29 @@ async def test_both_write_paths_compute_the_same_digest_for_every_entity() -> No
         single_hash = single_tx.run.await_args_list[0].kwargs["mb_hash"]
         batch_hash = batch_tx.run.await_args_list[0].kwargs["rows"][0]["mb_hash"]
         assert single_hash == batch_hash, single.__name__
+
+
+async def test_a_relation_without_a_target_does_not_keep_its_artist_incomplete() -> None:
+    tx = AsyncMock()
+    tx.run.return_value = Rows([{"owner": "1", "matched": 1}], created=1)
+    stats = dict.fromkeys(service.enrichment_stats, 0)
+    relations = [
+        ("1", {"type": "member of band", "target_discogs_artist_id": "2", "direction": "forward"}),
+        ("1", {"type": "member of band", "target_discogs_artist_id": None}),
+        ("3", {"type": "member of band", "target_discogs_artist_id": None}),
+    ]
+
+    complete = await _projections.create_relationship_edges_batch(tx, relations, stats)
+
+    assert complete == {"1": True}  # nothing writable is left for either artist
+    assert stats["relationships_skipped_missing_side"] == 2  # the unresolved targets are still counted
+    assert tx.run.await_count == 1  # artist 3 has nothing to write
+
+
+async def test_a_resolved_target_missing_from_the_graph_still_leaves_the_artist_incomplete() -> None:
+    tx = AsyncMock()
+    tx.run.return_value = Rows([])
+    stats = dict.fromkeys(service.enrichment_stats, 0)
+    relations = [("1", {"type": "member of band", "target_discogs_artist_id": "2", "direction": "forward"})]
+
+    assert await _projections.create_relationship_edges_batch(tx, relations, stats) == {"1": False}
