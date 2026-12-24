@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import argparse
 import asyncio
 import contextlib
 import contextvars
@@ -40,10 +41,10 @@ from common.telemetry import get_meter, provider_generation
 from meteorjson import JSONDecodeError, loads
 from neo4j.exceptions import AuthError, ClientError, Forbidden, ServiceUnavailable, SessionExpired
 
-from brainzgraphinator import _projections
+from brainzgraphinator import __version__, _projections
 from brainzgraphinator._queue_lifecycle import declare_stream_queue
 from brainzgraphinator.catalog_contract import ENTITY_TYPES as MUSICBRAINZ_DATA_TYPES
-from brainzgraphinator.config import BrainzgraphinatorConfig, ConfigError
+from brainzgraphinator.config import BrainzgraphinatorConfig, ConfigError, settings_help
 from brainzgraphinator.match_keys import CONTRACT_VIOLATION, missing_match_keys
 from brainzgraphinator.queue_names import (
     queue_name as catalog_queue_name,
@@ -1718,7 +1719,7 @@ async def _recover_consumers() -> None:
 async def main() -> int:
     """Run the service and return its process exit status.
 
-    0 is a clean (signal-driven) shutdown; 2 means an invalid numeric setting; 1 means startup gave up, which cli() turns
+    0 is a clean (signal-driven) shutdown; 2 means a missing required or invalid setting; 1 means startup gave up, which cli() turns
     into the process exit status so Docker's ``restart: on-failure`` restarts it.
     """
     global config, graph, queues, rabbitmq_manager, active_connection, active_channel, connection_check_task, consumer_watch_started_at
@@ -1923,8 +1924,24 @@ async def main() -> int:
     return EXIT_OK
 
 
-def cli() -> None:
-    """Run the async service from a console-script entry point."""
+def build_parser() -> argparse.ArgumentParser:
+    """Return the command-line parser; its epilog lists every setting, generated from the config definitions."""
+    parser = argparse.ArgumentParser(
+        prog="musicbrainz-graph-enricher",
+        description="GrooveMap MusicBrainz graph enricher. It takes no other arguments: it is configured through the environment.",
+        epilog=settings_help(),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
+    return parser
+
+
+def cli(argv: list[str] | None = None) -> None:
+    """Run the async service from a console-script entry point.
+
+    ``--help`` and ``--version`` exit 0 and an unknown argument exits 2 with usage, all before any setup, delay or connection.
+    """
+    build_parser().parse_args(argv)
     sys.exit(run(main()))
 
 

@@ -124,7 +124,9 @@ Only the credential variables (`NEO4J_USERNAME`, `NEO4J_PASSWORD`, `RABBITMQ_USE
 `RABBITMQ_PASSWORD`) support the Docker secret `_FILE` convention. Host and port variables are
 read directly from the environment.
 
-Operational tuning. Every numeric setting is validated once at startup: delays and timeouts must be integers of at least `0`, intervals and `NEO4J_BATCH_SIZE` integers of at least `1`, `NEO4J_BATCH_LINGER` a number of at least `0`, `HEALTH_PORT` an integer from `1` to `65535`. Each bad value is logged as one line naming the variable, the value and the expected form, and the process exits with status `2` without a traceback:
+Run `musicbrainz-graph-enricher --help` for every setting with its default and meaning, and `--version` for the package version; both exit `0` without starting the service. An unknown argument exits `2` with usage.
+
+Every setting is validated before the `STARTUP_DELAY` wait, and every problem is reported together: a missing `NEO4J_HOST`, `NEO4J_USERNAME` or `NEO4J_PASSWORD`, an unreadable `_FILE` secret, or a bad numeric value exits with status `2` straight away. Numeric rules: delays and timeouts must be integers of at least `0`, intervals and `NEO4J_BATCH_SIZE` integers of at least `1`, `NEO4J_BATCH_LINGER` a number of at least `0`, `HEALTH_PORT` an integer from `1` to `65535`. Each bad value is logged as one line naming the variable, the value and the expected form, with no traceback:
 
 | Variable | Default | Purpose |
 | --- | ---: | --- |

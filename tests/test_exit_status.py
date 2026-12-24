@@ -1,18 +1,22 @@
 """Process exit status of the cli entry point: startup give-up exits 1, clean shutdown exits 0."""
 
 import signal
+import sys
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
 import brainzgraphinator.brainzgraphinator as service
+from brainzgraphinator import __version__
+from brainzgraphinator.config import OTHER_SETTINGS, SETTINGS
 from tests.config_doubles import config_double
 from tests.neo4j_doubles import neo4j_driver, neo4j_session, neo4j_transaction
 
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
+    from pathlib import Path
 
 REQUIRED_ENV = {"NEO4J_HOST": "localhost", "NEO4J_USERNAME": "neo4j", "NEO4J_PASSWORD": "pw"}
 
@@ -23,6 +27,7 @@ def startup_harness(monkeypatch: pytest.MonkeyPatch) -> Iterator[MagicMock]:
     monkeypatch.setattr(service, "shutdown_requested", False)
     monkeypatch.setattr(service, "STARTUP_BANNER", "")
     monkeypatch.setenv("STARTUP_DELAY", "0")
+    monkeypatch.setattr(sys, "argv", ["musicbrainz-graph-enricher"])
     for name in ("NEO4J_HOST", "NEO4J_USERNAME", "NEO4J_PASSWORD", "HEALTH_PORT"):
         monkeypatch.delenv(name, raising=False)
         monkeypatch.delenv(f"{name}_FILE", raising=False)
@@ -45,9 +50,79 @@ def _run_cli() -> int:
     return exit_info.value.code
 
 
-def test_missing_required_env_exits_1(startup_harness: MagicMock) -> None:
-    assert _run_cli() == 1
+def test_missing_required_env_exits_2_before_the_startup_delay(
+    monkeypatch: pytest.MonkeyPatch, startup_harness: MagicMock, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setenv("STARTUP_DELAY", "5")
+    with patch.object(service, "logger") as log:
+        assert _run_cli() == 2
+    service.asyncio.sleep.assert_not_called()  # type: ignore[attr-defined]
+    lines = [call.args[0] for call in log.error.call_args_list]
+    assert len(lines) == 1
+    assert "Missing required environment variables: NEO4J_HOST, NEO4J_USERNAME, NEO4J_PASSWORD" in lines[0]
+    assert "Traceback" not in capsys.readouterr().err
     startup_harness.assert_called_once()
+
+
+def test_missing_and_bad_numeric_settings_are_reported_together(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("NEO4J_HOST", "localhost")
+    monkeypatch.setenv("STARTUP_DELAY", "abc")
+    with patch.object(service, "logger") as log:
+        assert _run_cli() == 2
+    lines = " ".join(call.args[0] for call in log.error.call_args_list)
+    assert "NEO4J_USERNAME, NEO4J_PASSWORD" in lines
+    assert "STARTUP_DELAY" in lines
+    service.asyncio.sleep.assert_not_called()  # type: ignore[attr-defined]
+
+
+def test_unreadable_secret_file_exits_2(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    for name, value in REQUIRED_ENV.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setenv("NEO4J_PASSWORD_FILE", str(tmp_path / "absent"))
+    assert _run_cli() == 2
+
+
+def _run_args(monkeypatch: pytest.MonkeyPatch, *args: str) -> int:
+    monkeypatch.setattr(sys, "argv", ["musicbrainz-graph-enricher", *args])
+    with pytest.raises(SystemExit) as exit_info:
+        service.cli()
+    assert isinstance(exit_info.value.code, int)
+    return exit_info.value.code
+
+
+def test_help_lists_every_setting_and_never_starts(
+    monkeypatch: pytest.MonkeyPatch, startup_harness: MagicMock, capsys: pytest.CaptureFixture[str]
+) -> None:
+    with patch.object(service, "main") as main:
+        assert _run_args(monkeypatch, "--help") == 0
+    main.assert_not_called()
+    service.asyncio.sleep.assert_not_called()  # type: ignore[attr-defined]
+    startup_harness.assert_not_called()
+    out = capsys.readouterr().out
+    assert "usage: musicbrainz-graph-enricher" in out
+    for setting in (*SETTINGS, *OTHER_SETTINGS):
+        assert setting.name in out
+        assert setting.meaning in out
+        if setting.default is not None:
+            assert f"default {setting.default}" in out
+
+
+def test_version_prints_the_package_version_and_never_starts(
+    monkeypatch: pytest.MonkeyPatch, startup_harness: MagicMock, capsys: pytest.CaptureFixture[str]
+) -> None:
+    with patch.object(service, "main") as main:
+        assert _run_args(monkeypatch, "--version") == 0
+    main.assert_not_called()
+    startup_harness.assert_not_called()
+    assert capsys.readouterr().out.strip() == f"musicbrainz-graph-enricher {__version__}"
+
+
+def test_unknown_argument_exits_2_with_usage(monkeypatch: pytest.MonkeyPatch, startup_harness: MagicMock, capsys: pytest.CaptureFixture[str]) -> None:
+    with patch.object(service, "main") as main:
+        assert _run_args(monkeypatch, "--bogus") == 2
+    main.assert_not_called()
+    startup_harness.assert_not_called()
+    assert "usage: musicbrainz-graph-enricher" in capsys.readouterr().err
 
 
 def test_invalid_health_port_exits_2(monkeypatch: pytest.MonkeyPatch, startup_harness: MagicMock) -> None:
