@@ -1039,7 +1039,7 @@ class EdgeRows(NamedTuple):
     """Supported relations grouped for the batched relationship statements."""
 
     by_type: dict[str, list[dict[str, Any]]]  # rows by edge type, in canonical direction
-    expected: dict[str, int]  # how many projectable relations each owner has
+    expected: dict[str, int]  # how many writable (target-resolved) relations each owner has
     missing: int  # relations that name no target
     self_references: int  # relations whose target resolves to the owner's own node
 
@@ -1067,10 +1067,12 @@ def _edge_rows(
         if target_discogs_id is not None and str(target_discogs_id) == owner:
             self_references += 1
             continue
-        expected[owner] = expected.get(owner, 0) + 1
         if target_discogs_id is None:
+            # Unwritable until the payload changes (and with it the digest), so it is counted as
+            # missing but must not keep the owner's relations incomplete on every replay.
             missing += 1
             continue
+        expected[owner] = expected.get(owner, 0) + 1
         edge_source_id, edge_target_id = owner, str(target_discogs_id)
         if relation.get("direction") == "backward":
             edge_source_id, edge_target_id = edge_target_id, edge_source_id
@@ -1090,7 +1092,8 @@ async def create_relationship_edges_batch(
 
     Each edge is stamped with its owner's dump version (`versions`, by owner). Returns, per source
     artist, whether every supported relation was projected. A relation whose target is missing or
-    not yet in the graph leaves its artist incomplete.
+    not yet in the graph leaves its artist incomplete; one with no target id cannot be written, so it
+    does not (it is counted in `relationships_skipped_missing_side`).
     """
     by_type, expected, missing, self_references = _edge_rows(relations, versions or {})
     stats["relationships_skipped_missing_side"] += missing

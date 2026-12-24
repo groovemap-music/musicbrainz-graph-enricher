@@ -236,6 +236,48 @@ async def test_relation_to_a_missing_target_is_retried_until_it_resolves(neo4j_d
 
 
 @pytest.mark.asyncio
+async def test_an_unresolved_target_does_not_keep_the_relations_gate_open(neo4j_driver: AsyncDriver) -> None:
+    resolved = {"type": "teacher", "target_type": "artist", "target_discogs_artist_id": "a2", "direction": "forward"}
+    unresolved = {"type": "teacher", "target_type": "artist", "target_discogs_artist_id": None, "direction": "forward"}
+
+    def work(*relations: dict[str, Any]) -> list[tuple[Any, Delivery]]:
+        return [(service.on_artist_message, Delivery({"id": "mb-a1", "discogs_artist_id": "a1", "relations": list(relations)}))]
+
+    async def stored() -> Any:
+        rows = await run(neo4j_driver, "MATCH (a:Artist {id: 'a1'}) RETURN a.mb_relations_hash AS h")
+        return rows[0]["h"]
+
+    async def edges() -> int:
+        return (await run(neo4j_driver, "MATCH (:Artist {id: 'a1'})-[e:TAUGHT]->() RETURN count(e) AS n"))[0]["n"]
+
+    # One resolved and one null target: the first delivery writes and stores the digest, replays write nothing.
+    await deliver(neo4j_driver, True, work(resolved, unresolved))
+    first = await stored()
+    assert first is not None
+    assert await edges() == 1
+    before = service.enrichment_stats["replays_skipped_unchanged"]
+    for _ in range(2):
+        await deliver(neo4j_driver, True, work(resolved, unresolved))
+    assert await stored() == first
+    assert service.enrichment_stats["replays_skipped_unchanged"] >= before + 2
+
+    # The null target later resolves: the payload and its digest change, so the new edge is written.
+    await run(neo4j_driver, "CREATE (:Artist {id: 'a3'})")
+    resolved_later = {**unresolved, "target_discogs_artist_id": "a3"}
+    await deliver(neo4j_driver, True, work(resolved, resolved_later))
+    assert await edges() == 2
+    assert await stored() not in (None, first)
+
+
+@pytest.mark.asyncio
+async def test_all_unresolved_targets_close_the_gate_with_nothing_to_write(neo4j_driver: AsyncDriver) -> None:
+    unresolved = {"type": "teacher", "target_type": "artist", "target_discogs_artist_id": None, "direction": "forward"}
+    await deliver(neo4j_driver, True, [(service.on_artist_message, Delivery({"id": "mb-a1", "discogs_artist_id": "a1", "relations": [unresolved]}))])
+    assert (await run(neo4j_driver, "MATCH (a:Artist {id: 'a1'}) RETURN a.mb_relations_hash AS h"))[0]["h"] is not None
+    assert await run(neo4j_driver, "MATCH (:Artist {id: 'a1'})-[e]->() RETURN count(e) AS n") == [{"n": 0}]
+
+
+@pytest.mark.asyncio
 async def test_the_operator_override_forces_reprojection(neo4j_driver: AsyncDriver) -> None:
     await deliver(neo4j_driver, True, messages())
     first = await stamps(neo4j_driver)
