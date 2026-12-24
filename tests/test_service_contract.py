@@ -1,6 +1,7 @@
 """Import and promoted catalog-contract smoke tests."""
 
 import ast
+import re
 from pathlib import Path
 
 import brainzgraphinator.brainzgraphinator as service
@@ -200,3 +201,12 @@ def test_release_and_history_docs_keep_remote_mutations_separately_approved() ->
     assert "Explicit operator approval" in history
     assert "visibility, tags, releases, packages, and container publication" in history
     assert "daf82a149aaa382b3cebbd4b43d3c82e53d4128e" in history
+
+
+def test_documented_health_counters_equal_enrichment_stats() -> None:
+    """The "Health counters" section names exactly the counters the health response exposes."""
+    text = (ROOT / "docs/graph-enrichment.md").read_text()
+    section = text.split("## Health counters", 1)[1].split("\n## ", 1)[0]
+    listing = section.split("The service merges", 1)[0]
+    documented = set(re.findall(r"`([a-z_]+)`", listing))
+    assert documented == set(service.enrichment_stats)
