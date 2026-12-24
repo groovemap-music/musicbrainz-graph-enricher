@@ -51,7 +51,7 @@ def test_readme_covers_the_service_operating_contract() -> None:
         "## Configuration",
         "NEO4J_PORT",
         "Only the credential variables",
-        "malformed JSON and other processing errors follow the generic requeue",
+        "unexpected errors that follow the generic requeue path",
         "## Development",
         "## Contracts and compatibility",
         "brainzgraphinator",

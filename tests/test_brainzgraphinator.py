@@ -642,14 +642,14 @@ class TestMessageHandling:
     @pytest.mark.asyncio
     @patch("brainzgraphinator.brainzgraphinator.shutdown_requested", False)
     async def test_on_data_message_unparseable_body(self) -> None:
-        """Unparseable message body results in nack with requeue."""
+        """An unparseable message body can never succeed, so it is dead-lettered at once."""
         mock_message = AsyncMock(spec=AbstractIncomingMessage)
         mock_message.body = b"not valid json{{"
 
         with patch("brainzgraphinator.brainzgraphinator.graph", neo4j_driver()):
             await on_artist_message(mock_message)
 
-        mock_message.nack.assert_called_once_with(requeue=True)
+        mock_message.nack.assert_called_once_with(requeue=False)
 
     @pytest.mark.asyncio
     @patch("brainzgraphinator.brainzgraphinator.shutdown_requested", False)

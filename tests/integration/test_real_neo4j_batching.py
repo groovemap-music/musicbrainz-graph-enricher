@@ -209,9 +209,10 @@ async def test_poison_record_fails_alone(neo4j_driver: AsyncDriver) -> None:
     results = await deliver(True, [(service.on_label_message, d) for d in [*good[:2], poison, *good[2:]]], neo4j_driver)
 
     assert [r.settlement for r in results].count(Settlement.ACK) == 5
-    assert results[2].settlement is Settlement.REQUEUE
+    # No redelivery can make Neo4j accept the map, so the record is dead-lettered on this delivery.
+    assert (results[2].settlement, results[2].outcome) == (Settlement.REJECT, "deterministic")
     assert [d.settlements for d in good] == [[("ack", None)]] * 5
-    assert poison.settlements == [("nack", True)]
+    assert poison.settlements == [("nack", False)]
     stored = await run(neo4j_driver, "MATCH (l:Label) WHERE l.mbid IS NOT NULL RETURN l.id AS id ORDER BY id")
     assert [r["id"] for r in stored] == [f"l{i}" for i in range(5)]
 

@@ -37,8 +37,8 @@ from common import (
 )
 from common.runtime_metrics import SECONDS_DURATION_BUCKETS
 from common.telemetry import get_meter, provider_generation
-from meteorjson import loads
-from neo4j.exceptions import ServiceUnavailable, SessionExpired
+from meteorjson import JSONDecodeError, loads
+from neo4j.exceptions import AuthError, ClientError, Forbidden, ServiceUnavailable, SessionExpired
 
 from brainzgraphinator import _projections
 from brainzgraphinator._queue_lifecycle import declare_stream_queue
@@ -480,8 +480,37 @@ class MusicBrainzDeliveryObserver:
 delivery_observer = MusicBrainzDeliveryObserver()
 
 
+class InvalidMessageError(ValueError):
+    """A delivery body that parsed as JSON but is not the object every catalog event is."""
+
+
+# ClientError categories that describe the server or the session rather than the record: an
+# expired credential, a missing database, a transaction timeout or a cluster role change fails
+# every record alike and clears without the record changing, so those stay on the paced requeue.
+_OPERATIONAL_CLIENT_ERROR_CATEGORIES = frozenset({"Security", "Database", "Transaction", "Cluster"})
+
+
+def is_deterministic_failure(error: BaseException) -> bool:
+    """Whether retrying ``error`` unchanged can never succeed, so the delivery is rejected at once.
+
+    A body that is not JSON, JSON that is not an object, and a Neo4j ``ClientError`` raised by the
+    record itself (a value Neo4j rejects, a constraint the record breaks) fail identically on every
+    redelivery. Neo4j's ``TransientError`` is not a ``ClientError``, and retryable or operational
+    client errors are excluded, so those keep the paced requeue with every unknown failure.
+    """
+    if isinstance(error, (JSONDecodeError, InvalidMessageError)):
+        return True
+    if isinstance(error, ClientError) and not isinstance(error, (AuthError, Forbidden)):
+        return not error.is_retryable() and error.category not in _OPERATIONAL_CLIENT_ERROR_CATEGORIES
+    return False
+
+
 def classify_delivery_failure(error: BaseException) -> FailureKind:
-    """Classify a failed delivery; database outages are transient."""
+    """Classify a failure the handler raised: database outages are transient, the rest deterministic.
+
+    The handler raises only outages and failures ``is_deterministic_failure`` accepts; it settles
+    every unknown failure itself with a paced requeue.
+    """
     if isinstance(error, (ServiceUnavailable, SessionExpired, DatabaseUnavailableError)):
         return FailureKind.TRANSIENT
     return FailureKind.DETERMINISTIC
@@ -1203,6 +1232,8 @@ def make_message_handler(data_type: str, enrich_fn: _projections.Projection) -> 
             try:
                 logger.debug("🔄 Received MusicBrainz message", data_type=data_type)
                 body: dict[str, Any] = loads(message.body)
+                if not isinstance(body, dict):
+                    raise InvalidMessageError(f"message body is a JSON {type(body).__name__}, not an object")
 
                 if await check_file_completion(body, data_type, message):
                     return DeliveryResult(Settlement.ACK, "control")
@@ -1269,6 +1300,15 @@ def make_message_handler(data_type: str, enrich_fn: _projections.Projection) -> 
             except asyncio.CancelledError:
                 raise
             except Exception as e:
+                if is_deterministic_failure(e):
+                    # Redelivering an unchanged record cannot succeed: the classifier rejects it
+                    # straight to the dead-letter queue instead of spending the requeue budget.
+                    logger.error(
+                        f"❌ Rejecting {data_type} MusicBrainz message that cannot succeed on retry",
+                        error_type=type(e).__name__,
+                        error=str(e),
+                    )
+                    raise
                 logger.error(
                     f"❌ Failed to process {data_type} MusicBrainz message",
                     error=str(e),

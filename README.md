@@ -96,10 +96,10 @@ its consumer for cancellation. `extraction_complete` first withdraws the MusicBr
 and relationships its dump no longer asserts, using the `dump_version` every write stamps (see
 [graph enrichment](docs/graph-enrichment.md#dump-versions-and-withdrawal)). On process shutdown, consumers are cancelled before database
 and broker teardown so new deliveries cannot be requeued in a hot loop. Records with a missing or
-empty `id` are rejected without requeue;
-malformed JSON and other processing errors follow the generic requeue path. Transient Neo4j failures
-and that generic path wait on the outage backoff before each requeue, and a delivery that keeps
-failing is dead-lettered after 500 requeues.
+empty `id` are rejected without requeue, and so are records no retry can repair: a body that is
+not JSON or not a JSON object, and a record Neo4j rejects with a client error. Transient Neo4j
+failures, and the unexpected errors that follow the generic requeue path, wait on the outage backoff
+before each requeue, and a delivery that keeps failing is dead-lettered after 500 requeues.
 
 See [consumer lifecycle](docs/consumer-cancellation.md),
 [completion signals](docs/file-completion-tracking.md), and

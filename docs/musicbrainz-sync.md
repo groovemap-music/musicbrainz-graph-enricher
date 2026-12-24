@@ -69,7 +69,8 @@ shared `UNWIND` transaction:
 - **Failure.** A transient Neo4j failure (`ServiceUnavailable`, `SessionExpired`,
   `DatabaseUnavailableError`) fails every delivery in the batch, and each one is requeued after the
   outage backoff. Any other batch failure is logged once and the batch's records are rewritten one
-  transaction each, so a poison record fails only its own delivery. See
+  transaction each, so a poison record fails only its own delivery. A record Neo4j rejects with a
+  client error is dead-lettered on that first delivery, so it does not fail later batches. See
   [failure handling](database-resilience.md).
 - **Opt-out.** `NEO4J_BATCH_MODE=false` (any value other than `true`) writes each delivery in its
   own transaction. That path does not use the relationship replay gate; see
