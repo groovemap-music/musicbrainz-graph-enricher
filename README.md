@@ -185,10 +185,10 @@ and the accepted
 | `OTEL_TRACES_EXPORTER` | `otlp` or `none` | `otlp` |
 | `OTEL_TRACES_SAMPLER` | Sampler name the SDK understands | `parentbased_traceidratio` |
 | `OTEL_TRACES_SAMPLER_ARG` | Sampling ratio for the ratio samplers | `1.0` |
-| `OTEL_SERVICE_NAME` | Overrides the `service.name` resource attribute (`brainzgraphinator`) | `brainzgraphinator` |
+| `OTEL_SERVICE_NAME` | Overrides the `service.name` resource attribute | `musicbrainz-graph-enricher` |
 | `OTEL_RESOURCE_ATTRIBUTES` | Extra resource attributes, for example `service.namespace=groovemap,deployment.environment.name=dev` | empty |
 
-`brainzgraphinator` records the following instruments, following the GrooveMap OpenTelemetry
+The service records the following instruments, following the GrooveMap OpenTelemetry
 metrics conventions (`source=musicbrainz`, `store=neo4j`):
 
 | Metric | Instrument | Attributes |
@@ -285,9 +285,15 @@ Some internal names remain intentionally unchanged because they are compatibilit
 - `brainzgraphinator` is the Python package name and the v1 AMQP consumer identifier. Existing
   durable queue, dead-letter exchange, and dead-letter queue names include this token.
 - `BrainzgraphinatorConfig` is the internal configuration class used by existing imports.
+- `groovemap.brainzgraphinator` is the OpenTelemetry instrumentation scope of the service's own
+  metrics and spans. A scope names the instrumenting Python package, not the service.
 
-These identifiers are not the public service identity. Runtime logs, health data, image metadata,
-the console command, and documentation use `musicbrainz-graph-enricher`.
+These identifiers are not the public service identity. Runtime logs (the `service` field),
+health data (the `service` field), telemetry (the `service.name` resource attribute, with
+`service.version` set to the package version), image metadata, the console command, and
+documentation use `musicbrainz-graph-enricher`. A deployment can still set `OTEL_SERVICE_NAME`
+to report a different `service.name`. The `logger` field in log lines is the Python module path,
+so it starts with the package name.
 
 ## Documentation
 

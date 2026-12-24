@@ -459,7 +459,7 @@ class TestTelemetryRegression:
         sample_artist_record: dict[str, Any],
     ) -> None:
         """setup_telemetry/shutdown_telemetry never raise, and message handling is unchanged."""
-        setup_telemetry("brainzgraphinator")
+        setup_telemetry(bgmod.SERVICE_NAME)
         try:
             mock_message = AsyncMock(spec=AbstractIncomingMessage)
             mock_message.body = dumps(sample_artist_record)
