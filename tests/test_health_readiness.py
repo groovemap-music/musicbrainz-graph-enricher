@@ -22,6 +22,7 @@ from neo4j.exceptions import ServiceUnavailable
 
 import brainzgraphinator.brainzgraphinator as bgmod
 from brainzgraphinator.brainzgraphinator import MUSICBRAINZ_DATA_TYPES, get_health_data, main, neo4j_health_probe
+from tests.config_doubles import config_double
 from tests.neo4j_doubles import neo4j_driver, neo4j_session, neo4j_transaction
 
 
@@ -233,7 +234,7 @@ class TestMainHealthAtEachStartupStep:
             observed.append((step, data["status"], data["current_task"]))
 
         mock_health_server.return_value = MagicMock()
-        mock_from_env.return_value = MagicMock(neo4j_host="bolt://localhost:7687", amqp_connection="amqp://localhost/")
+        mock_from_env.return_value = config_double(neo4j_host="bolt://localhost:7687", amqp_connection="amqp://localhost/")
 
         session = neo4j_session(health_record={"test": 1}, transaction=neo4j_transaction())
         connectivity_result = session.run.return_value

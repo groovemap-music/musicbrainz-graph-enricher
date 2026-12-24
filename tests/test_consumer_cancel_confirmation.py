@@ -9,6 +9,7 @@ import pytest
 from aio_pika import Queue
 
 import brainzgraphinator.brainzgraphinator as service
+from tests.config_doubles import config_double
 from tests.neo4j_doubles import neo4j_driver, neo4j_session, neo4j_transaction
 
 
@@ -220,7 +221,7 @@ async def test_main_sigterm_path_finishes_even_without_cancel_replies() -> None:
         patch.object(service, "start_event_loop_monitor"),
         patch.object(service, "shutdown_telemetry"),
         patch.object(service, "HealthServer", return_value=health),
-        patch.object(service.BrainzgraphinatorConfig, "from_env", return_value=MagicMock()),
+        patch.object(service.BrainzgraphinatorConfig, "from_env", return_value=config_double()),
         patch.object(service, "AsyncResilientNeo4jDriver", return_value=graph),
         patch.object(service, "AsyncResilientRabbitMQ", return_value=manager),
         patch.object(service, "CONSUMER_CANCEL_TIMEOUT", 0.01),

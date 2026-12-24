@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 import brainzgraphinator.brainzgraphinator as service
+from tests.config_doubles import config_double
 from tests.neo4j_doubles import neo4j_driver, neo4j_session, neo4j_transaction
 
 
@@ -49,11 +50,11 @@ def test_missing_required_env_exits_1(startup_harness: MagicMock) -> None:
     startup_harness.assert_called_once()
 
 
-def test_invalid_health_port_exits_1(monkeypatch: pytest.MonkeyPatch, startup_harness: MagicMock) -> None:
+def test_invalid_health_port_exits_2(monkeypatch: pytest.MonkeyPatch, startup_harness: MagicMock) -> None:
     for name, value in REQUIRED_ENV.items():
         monkeypatch.setenv(name, value)
     monkeypatch.setenv("HEALTH_PORT", "abc")
-    assert _run_cli() == 1
+    assert _run_cli() == 2
     startup_harness.assert_called_once()
 
 
@@ -71,7 +72,7 @@ def test_neo4j_unreachable_exits_1(monkeypatch: pytest.MonkeyPatch, startup_harn
 
 
 def _healthy_config_and_neo4j() -> tuple[MagicMock, Any]:
-    return MagicMock(), neo4j_driver(session=neo4j_session(health_record={"test": 1}, transaction=neo4j_transaction()))
+    return config_double(), neo4j_driver(session=neo4j_session(health_record={"test": 1}, transaction=neo4j_transaction()))
 
 
 def test_amqp_retries_exhausted_exits_1(startup_harness: MagicMock) -> None:
@@ -143,3 +144,69 @@ def test_clean_signal_shutdown_exits_0(monkeypatch: pytest.MonkeyPatch, startup_
     ):
         assert _run_cli() == 0
     startup_harness.assert_called_once()
+
+
+NUMERIC_SETTINGS = (
+    "HEALTH_PORT",
+    "STARTUP_DELAY",
+    "CONSUMER_CANCEL_DELAY",
+    "QUEUE_CHECK_INTERVAL",
+    "STUCK_CHECK_INTERVAL",
+    "STARTUP_IDLE_TIMEOUT",
+    "IDLE_LOG_INTERVAL",
+    "NEO4J_BATCH_SIZE",
+    "NEO4J_BATCH_LINGER",
+)
+
+
+@pytest.fixture
+def required_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    for name, value in REQUIRED_ENV.items():
+        monkeypatch.setenv(name, value)
+    for name in NUMERIC_SETTINGS:
+        monkeypatch.delenv(name, raising=False)
+
+
+@pytest.mark.usefixtures("required_env")
+@pytest.mark.parametrize("name", NUMERIC_SETTINGS)
+@pytest.mark.parametrize("bad", ["5m", "abc", "", "-1", "nan"])
+def test_bad_numeric_setting_exits_2_naming_it(
+    name: str, bad: str, monkeypatch: pytest.MonkeyPatch, startup_harness: MagicMock, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setenv(name, bad)
+    with patch.object(service, "logger") as log:
+        assert _run_cli() == 2
+    lines = [call.args[0] for call in log.error.call_args_list]
+    assert len(lines) == 1
+    assert name in lines[0]
+    assert repr(bad) in lines[0]
+    assert "expected" in lines[0]
+    assert "Traceback" not in capsys.readouterr().err
+    startup_harness.assert_called_once()
+
+
+@pytest.mark.usefixtures("required_env")
+def test_every_bad_numeric_setting_is_reported(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("CONSUMER_CANCEL_DELAY", "5m")
+    monkeypatch.setenv("STARTUP_DELAY", "abc")
+    monkeypatch.setenv("HEALTH_PORT", "70000")
+    with patch.object(service, "logger") as log:
+        assert _run_cli() == 2
+    lines = [call.args[0] for call in log.error.call_args_list]
+    assert [name for name in ("CONSUMER_CANCEL_DELAY", "STARTUP_DELAY", "HEALTH_PORT") if any(name in line for line in lines)] == [
+        "CONSUMER_CANCEL_DELAY",
+        "STARTUP_DELAY",
+        "HEALTH_PORT",
+    ]
+    assert len(lines) == 3
+
+
+@pytest.mark.usefixtures("required_env")
+def test_good_numeric_settings_are_applied(monkeypatch: pytest.MonkeyPatch) -> None:
+    from brainzgraphinator.config import BrainzgraphinatorConfig
+
+    monkeypatch.setenv("CONSUMER_CANCEL_DELAY", "0")
+    monkeypatch.setenv("NEO4J_BATCH_LINGER", "0.5")
+    monkeypatch.setenv("STARTUP_DELAY", "7")
+    config = BrainzgraphinatorConfig.from_env()
+    assert (config.consumer_cancel_delay, config.batch_linger, config.startup_delay, config.batch_size) == (0, 0.5, 7, 100)

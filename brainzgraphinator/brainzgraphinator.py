@@ -43,7 +43,7 @@ from neo4j.exceptions import AuthError, ClientError, Forbidden, ServiceUnavailab
 from brainzgraphinator import _projections
 from brainzgraphinator._queue_lifecycle import declare_stream_queue
 from brainzgraphinator.catalog_contract import ENTITY_TYPES as MUSICBRAINZ_DATA_TYPES
-from brainzgraphinator.config import BrainzgraphinatorConfig
+from brainzgraphinator.config import BrainzgraphinatorConfig, ConfigError
 from brainzgraphinator.match_keys import CONTRACT_VIOLATION, missing_match_keys
 from brainzgraphinator.queue_names import (
     queue_name as catalog_queue_name,
@@ -69,6 +69,7 @@ release_media_block = _projections.release_media_block
 SERVICE_NAME = "musicbrainz-graph-enricher"
 EXIT_OK = 0
 EXIT_STARTUP_FAILED = 1
+EXIT_CONFIG_INVALID = 2
 # This value is part of the v1 catalog-event wire contract. Renaming it would
 # create a second set of durable queues and strand messages in the existing set.
 WIRE_CONSUMER_NAME = "brainzgraphinator"
@@ -129,7 +130,7 @@ connection_consumer_tags: dict[str, str] = {}
 consumer_watch_started_at = 0.0
 consumer_cancel_tasks: dict[str, asyncio.Task[None]] = {}  # {"artists": asyncio.Task, ...}
 queues: dict[str, Any] = {}  # {"artists": queue_object, ...}
-CONSUMER_CANCEL_DELAY = int(os.environ.get("CONSUMER_CANCEL_DELAY", "300"))  # Default 5 minutes
+CONSUMER_CANCEL_DELAY = 300  # Default 5 minutes; main() applies CONSUMER_CANCEL_DELAY from the validated config
 CONSUMER_CANCEL_TIMEOUT = 5.0  # Bound confirmation and teardown within the shutdown grace period.
 consumer_recovery_requested = False
 
@@ -146,17 +147,17 @@ startup_task = "Initializing Neo4j connection"
 NEO4J_PROBE_INTERVAL = 15.0
 
 # Periodic queue checking settings
-QUEUE_CHECK_INTERVAL = int(os.environ.get("QUEUE_CHECK_INTERVAL", "3600"))  # Default 1 hour
+QUEUE_CHECK_INTERVAL = 3600  # Default 1 hour; main() applies the validated QUEUE_CHECK_INTERVAL
 
 # Interval for checking stuck state (consumers died unexpectedly)
-STUCK_CHECK_INTERVAL = int(os.environ.get("STUCK_CHECK_INTERVAL", "30"))  # Default 30 seconds
+STUCK_CHECK_INTERVAL = 30  # Default 30 seconds; main() applies the validated STUCK_CHECK_INTERVAL
 
 # Idle mode settings. STARTUP_IDLE_TIMEOUT doubles as the stuck-detector's startup grace
 # period (see _consumer_alarm_types): a data type with no registered consumer is only
 # reported once this many seconds have passed since the current connection's consumers
 # began registering, giving every consumer a chance to subscribe first.
-STARTUP_IDLE_TIMEOUT = int(os.environ.get("STARTUP_IDLE_TIMEOUT", "30"))
-IDLE_LOG_INTERVAL = int(os.environ.get("IDLE_LOG_INTERVAL", "300"))  # 5 min between idle status logs
+STARTUP_IDLE_TIMEOUT = 30  # main() applies the validated STARTUP_IDLE_TIMEOUT
+IDLE_LOG_INTERVAL = 300  # 5 min between idle status logs; main() applies the validated IDLE_LOG_INTERVAL
 
 # Idle mode state
 idle_mode = False
@@ -169,8 +170,8 @@ graph: AsyncResilientNeo4jDriver | None = None
 # further record has arrived within BATCH_LINGER seconds, so a lone message is delayed by at most
 # BATCH_LINGER. BATCH_MODE=false restores one transaction per message.
 BATCH_MODE = os.environ.get("NEO4J_BATCH_MODE", "true").lower() == "true"
-BATCH_SIZE = max(1, int(os.environ.get("NEO4J_BATCH_SIZE", "100")))
-BATCH_LINGER = float(os.environ.get("NEO4J_BATCH_LINGER", "0.05"))
+BATCH_SIZE = 100  # main() applies the validated NEO4J_BATCH_SIZE
+BATCH_LINGER = 0.05  # main() applies the validated NEO4J_BATCH_LINGER
 # Allow only one batch per data type to commit at a time. Off by default. Media writes take their
 # Medium/MediaFamily locks in one global order (_projections.lock_media_in_order), so parallel
 # flushes no longer deadlock even with many small batches (docs/media-family-contention.md); this
@@ -1717,11 +1718,12 @@ async def _recover_consumers() -> None:
 async def main() -> int:
     """Run the service and return its process exit status.
 
-    0 is a clean (signal-driven) shutdown; 1 means startup gave up, which cli() turns
+    0 is a clean (signal-driven) shutdown; 2 means an invalid numeric setting; 1 means startup gave up, which cli() turns
     into the process exit status so Docker's ``restart: on-failure`` restarts it.
     """
     global config, graph, queues, rabbitmq_manager, active_connection, active_channel, connection_check_task, consumer_watch_started_at
     global startup_complete, startup_task
+    global CONSUMER_CANCEL_DELAY, QUEUE_CHECK_INTERVAL, STUCK_CHECK_INTERVAL, STARTUP_IDLE_TIMEOUT, IDLE_LOG_INTERVAL, BATCH_SIZE, BATCH_LINGER
 
     startup_complete = False
     startup_task = "Initializing Neo4j connection"
@@ -1737,19 +1739,32 @@ async def main() -> int:
     start_event_loop_monitor()
     logger.info("🚀 Starting GrooveMap musicbrainz-graph-enricher service")
 
-    # Add startup delay for dependent services
-    startup_delay = int(os.environ.get("STARTUP_DELAY", "5"))
-    if startup_delay > 0:
-        logger.info(f"⏳ Waiting {startup_delay} seconds for dependent services to start...")
-        await asyncio.sleep(startup_delay)
-
-    # Initialize configuration
+    # Initialize configuration: every numeric setting is validated here, once, with logging up.
     try:
         config = BrainzgraphinatorConfig.from_env()
+    except ConfigError as e:
+        for problem in e.problems:
+            logger.error(f"❌ Invalid setting: {problem}")
+        shutdown_telemetry()
+        return EXIT_CONFIG_INVALID
     except ValueError as e:
         logger.error("❌ Configuration error", error=str(e))
         shutdown_telemetry()
         return EXIT_STARTUP_FAILED
+
+    CONSUMER_CANCEL_DELAY = config.consumer_cancel_delay
+    QUEUE_CHECK_INTERVAL = config.queue_check_interval
+    STUCK_CHECK_INTERVAL = config.stuck_check_interval
+    STARTUP_IDLE_TIMEOUT = config.startup_idle_timeout
+    IDLE_LOG_INTERVAL = config.idle_log_interval
+    BATCH_SIZE = config.batch_size
+    BATCH_LINGER = config.batch_linger
+
+    # Add startup delay for dependent services
+    startup_delay = config.startup_delay
+    if startup_delay > 0:
+        logger.info(f"⏳ Waiting {startup_delay} seconds for dependent services to start...")
+        await asyncio.sleep(startup_delay)
 
     # Start health server
     health_server = HealthServer(config.health_port, get_health_data)

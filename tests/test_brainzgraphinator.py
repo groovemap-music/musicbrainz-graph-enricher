@@ -37,6 +37,7 @@ from brainzgraphinator.brainzgraphinator import (
     schedule_consumer_cancellation,
     signal_handler,
 )
+from tests.config_doubles import config_double
 from tests.neo4j_doubles import neo4j_driver, neo4j_result, neo4j_session, neo4j_transaction
 
 
@@ -1763,7 +1764,7 @@ class TestMainNeo4jFailure:
         """Test main() returns after logging error when Neo4j session raises."""
         mock_health_server.return_value = MagicMock()
 
-        mock_config = MagicMock()
+        mock_config = config_double()
         mock_config.neo4j_host = "bolt://localhost:7687"
         mock_config.neo4j_username = "neo4j"
         mock_config.neo4j_password = "password"
@@ -1802,7 +1803,7 @@ class TestMainNeo4jFailure:
     ) -> None:
         """Without the persisted violation state a later sweep could strip a blocked stream."""
         mock_health_server.return_value = MagicMock()
-        mock_from_env.return_value = MagicMock()
+        mock_from_env.return_value = config_double()
         mock_neo4j_class.return_value = neo4j_driver()
 
         with (
@@ -1838,7 +1839,7 @@ class TestMainAmqpRetryExhausted:
         """Test main() returns after exhausting all RabbitMQ connect retries."""
         mock_health_server.return_value = MagicMock()
 
-        mock_config = MagicMock()
+        mock_config = config_double()
         mock_config.neo4j_host = "bolt://localhost:7687"
         mock_config.neo4j_username = "neo4j"
         mock_config.neo4j_password = "password"
@@ -1891,7 +1892,7 @@ class TestMainSuccessfulStartupAndShutdown:
         """Test successful main execution with startup and graceful shutdown."""
         mock_health_server.return_value = MagicMock()
 
-        mock_config = MagicMock()
+        mock_config = config_double()
         mock_config.neo4j_host = "bolt://localhost:7687"
         mock_config.neo4j_username = "neo4j"
         mock_config.neo4j_password = "password"
@@ -1962,7 +1963,7 @@ class TestMainStartupDelay:
     @patch("brainzgraphinator.brainzgraphinator.signal.signal")
     @patch("brainzgraphinator.brainzgraphinator.setup_logging")
     @patch("brainzgraphinator.brainzgraphinator.HealthServer")
-    @patch("brainzgraphinator.brainzgraphinator.BrainzgraphinatorConfig.from_env", side_effect=ValueError("stop early"))
+    @patch("brainzgraphinator.brainzgraphinator.BrainzgraphinatorConfig.from_env", return_value=config_double(startup_delay=3))
     async def test_main_startup_delay(
         self,
         _mock_from_env: MagicMock,
@@ -1970,15 +1971,20 @@ class TestMainStartupDelay:
         _mock_setup_logging: MagicMock,
         _mock_signal: MagicMock,
     ) -> None:
-        """Test that startup delay is applied before config load."""
+        """STARTUP_DELAY from the validated config is waited out before startup continues."""
         mock_health_server.return_value = MagicMock()
+        session = MagicMock()
+        session.__aenter__ = AsyncMock(side_effect=OSError("stop early"))
+        session.__aexit__ = AsyncMock(return_value=None)
+        driver = MagicMock()
+        driver.session.return_value = session
         sleep_calls: list[float] = []
 
         async def track_sleep(duration: float) -> None:
             sleep_calls.append(duration)
 
         with (
-            patch.dict("os.environ", {"STARTUP_DELAY": "3"}),
+            patch("brainzgraphinator.brainzgraphinator.AsyncResilientNeo4jDriver", return_value=driver),
             patch("brainzgraphinator.brainzgraphinator.asyncio.sleep", side_effect=track_sleep),
             patch("brainzgraphinator.brainzgraphinator.logger"),
         ):
@@ -2009,7 +2015,7 @@ class TestMainAmqpConnectionNone:
         """Test main() returns when shutdown requested during connection attempts."""
         mock_health_server.return_value = MagicMock()
 
-        mock_config = MagicMock()
+        mock_config = config_double()
         mock_config.neo4j_host = "bolt://localhost:7687"
         mock_config.neo4j_username = "neo4j"
         mock_config.neo4j_password = "password"
