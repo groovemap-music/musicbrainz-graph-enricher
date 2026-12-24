@@ -24,6 +24,29 @@ image-deps-check` verifies that the image holds exactly the distributions `uv.lo
 release-dry-run` produces local checksums, an SBOM, third-party notices, and provenance without
 creating a tag, upload, release, or repository setting.
 
+The thin workflow callers pin `groovemap-music/automation` as `@<forty-character commit SHA> # vX.Y.Z`,
+for example `@8e00573c94eac5e4f9a5cad6b989b51f6572fde5 # v0.1.0`. The SHA is the commit that the
+annotated automation tag dereferences to; the comment names the tag. Dependabot's github-actions
+updates read the comment to move the pin release by release. `just hygiene` reads only the bare SHA,
+which the trailing comment does not change. `tests/test_automation_contract.py` checks this shape, not
+a fixed SHA, so each bump keeps the check green.
+
+That shape does not prove the SHA is the release the comment names, so `scripts/verify-automation-pin.py`
+binds them. It reads every pin in `.github/workflows/*.yml` and `*.yaml`, then asks `groovemap-music/automation`'s own
+tags (`git ls-remote` of `refs/tags/vX.Y.Z` and `refs/tags/vX.Y.Z^{}`) which commit the tag peels to, and
+fails unless that is the pinned SHA. It never resolves the SHA itself, because GitHub also resolves
+fork-network commits. It fails closed on any line it cannot read as a pin, including backslashes,
+carriage returns, and quoted, flow, anchored, or multi-line `uses:` syntax.
+
+- `just hygiene --fetch` (so `just setup`) runs it first and refuses to fetch or run automation code
+  for a pin that is not its tag's commit. `just check` stays offline.
+- The `Automation pin` job in `ci.yml` runs it on every pull request, outside the reusable workflow, with
+  `contents: read`, no secrets, and no setup or check command.
+- **Operator action:** add `Automation pin` as a required status check in the repository ruleset. A job
+  that is not required does not block a merge.
+- `.github/CODEOWNERS` covers `.github/workflows/` and the verifier.
+- Background: automation's `docs/interfaces.md`, "Verifying that a pin is the release it names".
+
 A version-tag release publishes one multi-platform image index for `linux/amd64` and
 `linux/arm64`. Each platform builds on a native runner, which runs only `just setup` and `just
 prepare-runtime-wheel` before the image build (`just setup` also fetches the pinned publication-hygiene script), so the Dockerfile must not copy anything that
