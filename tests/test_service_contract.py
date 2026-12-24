@@ -36,6 +36,16 @@ def _env_reads() -> tuple[dict[str, str | None], list[str]]:
         for node in ast.walk(ast.parse(source.read_text(), str(source))):
             if isinstance(node, ast.Subscript) and _is_environ(node.value):
                 key = node.slice
+            elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "Setting" and node.args:
+                # A definition in brainzgraphinator.config: the one place the name, default and meaning live.
+                key = node.args[0]
+                if isinstance(key, ast.Constant) and isinstance(key.value, str):
+                    # Defaults are only documented in README rows for the validated numeric settings (those with a kind).
+                    numeric_default = node.args[2] if len(node.args) > 4 else None
+                    reads[key.value] = str(numeric_default.value) if isinstance(numeric_default, ast.Constant) else None
+                    continue
+                unchecked.append(f"{source.relative_to(ROOT)}:{node.lineno}")
+                continue
             elif isinstance(node, ast.Call) and (
                 (isinstance(node.func, ast.Name) and node.func.id in _ENV_READERS)
                 or (isinstance(node.func, ast.Attribute) and node.func.attr in _ENV_READERS)
@@ -44,6 +54,8 @@ def _env_reads() -> tuple[dict[str, str | None], list[str]]:
                 if not node.args:
                     continue
                 key = node.args[0]
+                if isinstance(key, ast.Attribute) and key.attr == "name":
+                    continue  # Driven by a Setting definition, which is scanned itself.
             else:
                 continue
             if not (isinstance(key, ast.Constant) and isinstance(key.value, str)):
