@@ -1,6 +1,17 @@
 {
   "binding_sha256": "5ec6d7e0317e39396b9b40effb4804e70242768b95499b922b161c6f300c1273",
   "contract_sha256": "53073d4b4aac07655abe18688a4eb9c4902481f50dbd02b5b61c083c4b83be2f",
+  "event_schema_source": "contracts/catalog-events/v1/schemas/event.schema.json at producer_commit, vendored byte-for-byte",
+  "match_keys": {
+    "contract_sha256": "aa1edf43cc95a896d9773a3304320be57873a0e7c65c9918d2ce0781bfd9c24d",
+    "fixtures_sha256": {
+      "artists": "81296eceb02fe7fd27303dfe261ae1ee7a10fe4053d06e29e96ac9dcd0b0007d",
+      "labels": "baa31f7675115f507781528a7a5ad2146e76a1b05898f1d96ba4a1ac8f52832f",
+      "release-groups": "f95760e894f6a396e8b8ef4f45f032c681b126c226f12dc0396dca6d72e16d20",
+      "releases": "1dec4db3d6e5f68bc5e997067691c948d7c4b2a629185baa87d62b7b9950bfdb"
+    },
+    "fixtures_source": "src/musicbrainz/jsonl_parser.rs parse_mb_artist_line, parse_mb_label_line, parse_mb_release_line, parse_mb_release_group_line, extract_entity_rels and enrich_relations at producer_commit; the release media block is the promoted contract's fixture payload"
+  },
   "migration_transform": "Adds country and release_events to the release fixture payload (plus catalog_numbers, not yet consumed) so downstream projections can carry MusicBrainz's regional release data.",
   "producer_commit": "ada3fead007a4f83eaef55b82265443da3845b31",
   "producer_repository": "https://github.com/groovemap-music/musicbrainz-ingestion"

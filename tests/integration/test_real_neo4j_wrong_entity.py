@@ -184,7 +184,7 @@ def artist(mbid: str, discogs_id: str | None, version: str, *relations: dict[str
 
 
 def relation(kind: str, target: str, direction: str = "forward") -> dict[str, Any]:
-    return {"type": kind, "target_discogs_artist_id": target, "direction": direction}
+    return {"type": kind, "target_type": "artist", "target_discogs_artist_id": target, "direction": direction}
 
 
 def mb_edge(version: str, *owners: str) -> dict[str, Any]:

@@ -104,10 +104,14 @@ def sample_artist_record():
         "relations": [
             {
                 "type": "member of band",
+                "target_type": "artist",
+                "direction": "forward",
                 "target_discogs_artist_id": 67890,
             },
             {
                 "type": "collaboration",
+                "target_type": "artist",
+                "direction": "forward",
                 "target_discogs_artist_id": 11111,
             },
         ],
@@ -161,4 +165,13 @@ def isolated_consumer_recovery(monkeypatch: pytest.MonkeyPatch):
     import brainzgraphinator.brainzgraphinator as service
 
     monkeypatch.setattr(service, "consumer_recovery_requested", False)
+    yield
+
+
+@pytest.fixture(autouse=True)
+def isolated_contract_violations(monkeypatch: pytest.MonkeyPatch):
+    """Start every test with no contract violations: one keeps health unhealthy until restart."""
+    import brainzgraphinator.brainzgraphinator as service
+
+    monkeypatch.setattr(service, "contract_violations", dict.fromkeys(service.MUSICBRAINZ_DATA_TYPES, 0))
     yield

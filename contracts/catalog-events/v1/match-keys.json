@@ -1,0 +1,38 @@
+{
+  "contract": "groovemap.musicbrainz-graph-enricher.catalog-event-match-keys",
+  "version": 1,
+  "description": "The catalog-event keys the enricher matches records on. A data message must carry each key for its entity type, even when the value is null (null means the dump has no cross-reference); a message that lacks one is dead-lettered as a ContractViolation rather than acked as unmatched. Each entry of an artist's relations carries relation_keys, and an entry whose target_type is artist_target_type also carries artist_relation_keys. Mirrors brainzgraphinator/match_keys.py; the full fixtures under fixtures/ are the producer's payload shapes at source.json's producer_commit.",
+  "record_keys": {
+    "artists": [
+      "discogs_artist_id",
+      "relations"
+    ],
+    "labels": [
+      "discogs_label_id"
+    ],
+    "release-groups": [
+      "discogs_master_id"
+    ],
+    "releases": [
+      "discogs_release_id"
+    ]
+  },
+  "relation_entity_types": [
+    "artists"
+  ],
+  "relation_keys": [
+    "direction",
+    "target_type",
+    "type"
+  ],
+  "artist_target_type": "artist",
+  "artist_relation_keys": [
+    "target_discogs_artist_id"
+  ],
+  "fixtures": {
+    "artists": "fixtures/musicbrainz-artists.full.json",
+    "labels": "fixtures/musicbrainz-labels.full.json",
+    "release-groups": "fixtures/musicbrainz-release-groups.full.json",
+    "releases": "fixtures/musicbrainz-releases.full.json"
+  }
+}

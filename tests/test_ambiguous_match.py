@@ -28,14 +28,14 @@ PERSON = {
     "discogs_artist_id": "7",
     "dump_version": V,
     "type": "Person",
-    "relations": [{"type": "member of band", "target_discogs_artist_id": "8"}],
+    "relations": [{"type": "member of band", "target_type": "artist", "direction": "forward", "target_discogs_artist_id": "8"}],
 }
 PROJECT = {
     "id": "mbid-PROJECT",
     "discogs_artist_id": "7",
     "dump_version": V,
     "type": "Group",
-    "relations": [{"type": "founder", "target_discogs_artist_id": "9"}],
+    "relations": [{"type": "founder", "target_type": "artist", "direction": "forward", "target_discogs_artist_id": "9"}],
 }
 
 

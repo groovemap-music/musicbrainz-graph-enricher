@@ -44,6 +44,7 @@ from brainzgraphinator import _projections
 from brainzgraphinator._queue_lifecycle import declare_stream_queue
 from brainzgraphinator.catalog_contract import ENTITY_TYPES as MUSICBRAINZ_DATA_TYPES
 from brainzgraphinator.config import BrainzgraphinatorConfig
+from brainzgraphinator.match_keys import CONTRACT_VIOLATION, missing_match_keys
 from brainzgraphinator.queue_names import (
     queue_name as catalog_queue_name,
 )
@@ -92,6 +93,11 @@ last_message_time = {
     "releases": 0.0,
 }
 completed_files: set[str] = set()  # Track which files have completed processing
+# Records dead-lettered because they lack a key the enricher matches on (see match_keys). A
+# missing key would otherwise read as "no Discogs match", so a renamed producer field would look
+# like a dump that links nothing. Any violation keeps the service unhealthy until it restarts:
+# the producer and this consumer disagree, and the dead-lettered records need replaying once fixed.
+contract_violations = {"artists": 0, "labels": 0, "release-groups": 0, "releases": 0}
 
 # Paces every requeue, because nothing else does: RabbitMQ 4.3.5 and 4.4.0 do not spend
 # x-delivery-limit on nack(requeue=True). A paced requeue earns common.run_delivery's budget
@@ -192,6 +198,7 @@ enrichment_stats = {
     "records_skipped_older": 0,
     "entities_withdrawn": 0,
     "relationships_withdrawn": 0,
+    "contract_violations": 0,
 }
 
 # Deliveries of each stream that have started and not yet settled. extraction_complete waits for
@@ -587,6 +594,10 @@ def get_health_data() -> dict[str, Any]:
     if is_stuck:
         active_task = "STUCK - consumers died, awaiting recovery"
 
+    violation_types = _contract_violation_types()
+    if violation_types and not is_stuck:
+        active_task = "CONTRACT VIOLATION - records missing match keys were dead-lettered"
+
     neo4j_circuit = _neo4j_circuit_state()
 
     if neo4j_circuit is CircuitState.OPEN:
@@ -596,7 +607,7 @@ def get_health_data() -> dict[str, Any]:
     elif not startup_complete:
         status = "starting"
         active_task = startup_task
-    elif graph is None or is_stuck or consumer_recovery_requested:
+    elif graph is None or is_stuck or consumer_recovery_requested or violation_types:
         status = "unhealthy"
     else:
         status = "healthy"
@@ -609,6 +620,8 @@ def get_health_data() -> dict[str, Any]:
         "last_message_time": last_message_time.copy(),
         "active_consumers": list(consumer_tags.keys()),
         "consumer_alarm_types": alarm_types,
+        "contract_violation_types": violation_types,
+        "contract_violations": _contract_violations_snapshot(),
         "neo4j_circuit": None if neo4j_circuit is None else neo4j_circuit.value,
         "completed_files": list(completed_files),
         "enrichment_stats": _get_enrichment_stats_snapshot(),
@@ -642,6 +655,28 @@ async def neo4j_health_probe() -> None:
         except Exception as e:
             circuit = _neo4j_circuit_state()
             logger.warning("⚠️ Neo4j health probe failed", error=str(e), circuit=None if circuit is None else circuit.value)
+
+
+def _contract_violations_snapshot() -> dict[str, int]:
+    """Thread-safe copy of the per-type contract-violation counts."""
+    with _stats_thread_lock:
+        return contract_violations.copy()
+
+
+def _contract_violation_types() -> list[str]:
+    """Data types that have dead-lettered a record missing a match key since the service started."""
+    return [data_type for data_type, count in _contract_violations_snapshot().items() if count > 0]
+
+
+async def _count_contract_violation(data_type: str) -> None:
+    """Count one contract violation, per type and in enrichment_stats, under the stats locks."""
+    global _stats_lock
+    if _stats_lock is None:
+        _stats_lock = asyncio.Lock()
+    async with _stats_lock:
+        with _stats_thread_lock:
+            contract_violations[data_type] = contract_violations.get(data_type, 0) + 1
+            enrichment_stats["contract_violations"] += 1
 
 
 def _get_enrichment_stats_snapshot() -> dict[str, int]:
@@ -1255,6 +1290,21 @@ def make_message_handler(data_type: str, enrich_fn: _projections.Projection) -> 
                 if not data_id:
                     logger.warning("⚠️ Nacking record with empty mbid/id", data_type=data_type)
                     return DeliveryResult(Settlement.REJECT, "failed", "ValidationError")
+
+                # A record without a key the enricher matches on would be acked as unmatched,
+                # so a producer that renamed the key would look like a dump linking nothing.
+                # Null is a real "no cross-reference"; absence is a contract violation.
+                missing = missing_match_keys(data_type, body)
+                if missing:
+                    await _count_contract_violation(data_type)
+                    logger.error(
+                        "❌ Dead-lettering record missing catalog-event match keys",
+                        data_type=data_type,
+                        mbid=data_id,
+                        missing_keys=missing[:10],
+                        missing_count=len(missing),
+                    )
+                    return DeliveryResult(Settlement.REJECT, "failed", CONTRACT_VIOLATION)
 
                 if graph is None:
                     raise RuntimeError("Neo4j driver not initialized")

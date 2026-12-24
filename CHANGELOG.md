@@ -3,6 +3,12 @@
 All notable changes to this repository will be recorded here by Commitizen from
 Conventional Commits.
 
+## Unreleased
+
+### Release notes
+
+A record that lacks a key the enricher matches on (`discogs_artist_id`, `discogs_label_id`, `discogs_master_id`, `discogs_release_id`, an artist's `relations`, or a relation's `type`, `target_type`, `direction` or, for an artist target, `target_discogs_artist_id`) is now dead-lettered on its first delivery instead of being acked as unmatched. A null value is still an ordinary unmatched record. Such a record counts as `failed` with `error.type=ContractViolation`, is counted in the health payload's `contract_violations`, and keeps the service `unhealthy` until it restarts, so an upstream field rename no longer looks like a dump that matched nothing. The current musicbrainz-ingestion producer writes every one of these keys, so no record it sends is affected. No schema or configuration change.
+
 ## v0.6.1 (2026-12-07)
 
 ### Release notes

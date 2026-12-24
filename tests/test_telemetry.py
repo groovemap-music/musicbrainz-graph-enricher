@@ -128,9 +128,8 @@ class TestPipelineMessages:
         mock_neo4j_driver: MagicMock,
         sample_artist_record: dict[str, Any],
     ) -> None:
-        """A record with no Discogs id is deliberately skipped, not failed."""
-        record = dict(sample_artist_record)
-        del record["discogs_artist_id"]
+        """A record with a null Discogs id is deliberately skipped, not failed."""
+        record = {**sample_artist_record, "discogs_artist_id": None}
         mock_message = AsyncMock(spec=AbstractIncomingMessage)
         mock_message.body = dumps(record)
         mock_session = await mock_neo4j_driver.session(database="neo4j").__aenter__()

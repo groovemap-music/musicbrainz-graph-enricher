@@ -197,8 +197,11 @@ metrics conventions (`source=musicbrainz`, `store=neo4j`):
 | `groovemap.pipeline.batch.flush.duration` | histogram, s | `store`, `entity`, `outcome` |
 | `groovemap.pipeline.consumers.active` | up-down counter | `source` |
 
-`outcome=skipped` is the common case here: a record with no resolved Discogs id is
-deliberately left unenriched rather than treated as an error (see [Data flow](#data-flow)).
+`outcome=skipped` is the common case here: a record whose Discogs id is null is
+deliberately left unenriched rather than treated as an error (see [Data flow](#data-flow)). A
+record that lacks the Discogs id key, or another key the enricher matches on, is a contract
+violation instead: it is dead-lettered, counted as `failed` with `error.type=ContractViolation`,
+and keeps health `unhealthy` (see [match keys](docs/graph-enrichment.md#match-keys)).
 `groovemap.pipeline.batch.size` records the number of records each flush wrote, up to
 `NEO4J_BATCH_SIZE`; it is always `1` with `NEO4J_BATCH_MODE=false`. A batch that fails for a
 non-transient reason is recorded as one `failed` flush, and the one-record rewrites that follow
@@ -268,8 +271,11 @@ tagging, and pushing remain separate operations.
 The v1 catalog-event contract is promoted byte-for-byte from
 [`musicbrainz-ingestion`](https://github.com/groovemap-music/musicbrainz-ingestion), and the
 persistence contract is promoted from
-[`database-schema`](https://github.com/groovemap-music/database-schema). `just source-check`
-verifies the promoted artifacts and generated binding.
+[`database-schema`](https://github.com/groovemap-music/database-schema). The event schema the
+catalog contract pins by digest is vendored beside it, and full per-stream fixtures record the
+producer's payload shape at the pinned commit, including every key the enricher matches on.
+`just source-check` verifies the promoted artifacts, the generated binding, and that every full
+fixture carries those [match keys](docs/graph-enrichment.md#match-keys).
 
 Some internal names remain intentionally unchanged because they are compatibility boundaries:
 

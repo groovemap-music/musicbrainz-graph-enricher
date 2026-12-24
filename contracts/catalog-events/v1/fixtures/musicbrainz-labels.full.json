@@ -1,0 +1,18 @@
+{
+  "area": "United Kingdom",
+  "disambiguation": "",
+  "discogs_label_id": null,
+  "external_links": [],
+  "id": "contract-musicbrainz-labels",
+  "label_code": 299,
+  "life_span": {
+    "begin": "1923",
+    "end": null,
+    "ended": false
+  },
+  "mb_type": "Original Production",
+  "name": "Contract Label",
+  "relations": [],
+  "sha256": "",
+  "type": "data"
+}

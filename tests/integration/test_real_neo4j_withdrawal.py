@@ -89,7 +89,7 @@ async def complete(driver: AsyncDriver, data_type: str, version: str) -> None:
 
 
 def artist(mbid: str, discogs_id: str | None, version: str, **extra: Any) -> dict[str, Any]:
-    return {"id": mbid, "discogs_artist_id": discogs_id, "dump_version": version, "type": "Person", **extra}
+    return {"id": mbid, "discogs_artist_id": discogs_id, "dump_version": version, "type": "Person", "relations": [], **extra}
 
 
 async def mb_properties(driver: AsyncDriver, label: str = "Artist") -> dict[str, dict[str, Any]]:
@@ -130,8 +130,8 @@ async def test_a_repointed_then_unlinked_artist_leaves_no_mbid_behind(neo4j_driv
 
 @pytest.mark.asyncio
 async def test_a_removed_relation_is_deleted_and_an_unchanged_one_kept(neo4j_driver: AsyncDriver, batched: bool) -> None:
-    member = {"type": "member of band", "target_discogs_artist_id": "2"}
-    teacher = {"type": "teacher", "target_discogs_artist_id": "2"}
+    member = {"type": "member of band", "target_type": "artist", "target_discogs_artist_id": "2", "direction": "forward"}
+    teacher = {"type": "teacher", "target_type": "artist", "target_discogs_artist_id": "2", "direction": "forward"}
     await deliver(neo4j_driver, batched, "artists", artist("mbid-A", "1", OLD, relations=[member, teacher]), artist("mbid-B", "2", OLD))
     await complete(neo4j_driver, "artists", OLD)
     assert set(await edges(neo4j_driver)) == {("1", "MEMBER_OF", "2"), ("1", "TAUGHT", "2")}
@@ -151,7 +151,7 @@ async def test_a_removed_relation_is_deleted_and_an_unchanged_one_kept(neo4j_dri
     }
 
 
-MEMBER = {"type": "member of band", "target_discogs_artist_id": "2"}
+MEMBER = {"type": "member of band", "target_type": "artist", "target_discogs_artist_id": "2", "direction": "forward"}
 # What the Discogs enricher writes and re-asserts: a MEMBER_OF MERGE with no `source` in the
 # pattern, which removes `mb_created` from every edge it matches (discogs-graph-enricher q4v3).
 DISCOGS_MEMBERSHIP = "MATCH (a:Artist {id: '1'}), (b:Artist {id: '2'}) MERGE (a)-[r:MEMBER_OF]->(b) REMOVE r.mb_created"
@@ -266,7 +266,7 @@ async def test_the_startup_split_runs_in_chunks(neo4j_driver: AsyncDriver) -> No
 
 @pytest.mark.asyncio
 async def test_an_older_record_writes_nothing(neo4j_driver: AsyncDriver, batched: bool) -> None:
-    member = {"type": "member of band", "target_discogs_artist_id": "2"}
+    member = {"type": "member of band", "target_type": "artist", "target_discogs_artist_id": "2", "direction": "forward"}
     await deliver(neo4j_driver, batched, "artists", artist("mbid-A", "1", NEW, type="Group"))
     before = await mb_properties(neo4j_driver)
 

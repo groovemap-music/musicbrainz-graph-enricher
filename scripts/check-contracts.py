@@ -22,6 +22,10 @@ with (ROOT / "pyproject.toml").open("rb") as source:
     pyproject = tomllib.load(source)
 
 assert digest(ROOT / "contracts/catalog-events/v1/contract.json") == catalog_source["contract_sha256"]
+catalog_contract = json.loads((ROOT / "contracts/catalog-events/v1/contract.json").read_text())
+catalog_dir = ROOT / "contracts/catalog-events/v1"
+# The event schema is vendored, not only referenced by digest, so the digest is checked against bytes.
+assert digest(catalog_dir / catalog_contract["event_schema"]) == catalog_contract["event_schema_sha256"]
 assert digest(ROOT / "brainzgraphinator/catalog_contract.py") == catalog_source["binding_sha256"]
 assert digest(ROOT / "contracts/persistence/v1/compatibility.json") == persistence_source["contract_sha256"]
 relationship_types_source = json.loads((ROOT / "contracts/projections/v1/source.json").read_text())
@@ -47,3 +51,47 @@ assert "@sha256:" in integration["database"]["image"]
 assert integration["network"] == {"bind": "127.0.0.1", "bolt_port": "ephemeral"}
 assert integration["command"] == "just test-integration"
 assert integration["database"]["image"] in (ROOT / "scripts/test-integration.sh").read_text()
+
+
+def missing_match_keys(entity: str, payload: dict[str, object]) -> list[str]:
+    """The match keys a fixture lacks, read from match-keys.json alone (not the package's copy)."""
+    missing = [key for key in match_keys["record_keys"][entity] if key not in payload]
+    if entity not in match_keys["relation_entity_types"]:
+        return missing
+    relations = payload.get("relations")
+    if not isinstance(relations, list) or not relations:
+        return [*missing, "relations[] (a non-empty list, so the relation keys are checked)"]
+    if not any(isinstance(r, dict) and r.get("target_type") == match_keys["artist_target_type"] for r in relations):
+        missing.append(f"relations[] entry with target_type {match_keys['artist_target_type']!r}")
+    for index, relation in enumerate(relations):
+        if not isinstance(relation, dict):
+            missing.append(f"relations[{index}]")
+            continue
+        required = list(match_keys["relation_keys"])
+        if relation.get("target_type") == match_keys["artist_target_type"]:
+            required += match_keys["artist_relation_keys"]
+        missing += [f"relations[{index}].{key}" for key in required if key not in relation]
+    return missing
+
+
+# A producer field rename must not read as "nothing matched": every promoted full fixture carries
+# every key the enricher matches on (null allowed), and is the shape the event schema requires.
+match_keys = json.loads((catalog_dir / "match-keys.json").read_text())
+assert match_keys["contract"] == "groovemap.musicbrainz-graph-enricher.catalog-event-match-keys"
+assert match_keys["version"] == 1
+assert digest(catalog_dir / "match-keys.json") == catalog_source["match_keys"]["contract_sha256"]
+event_schema = json.loads((catalog_dir / catalog_contract["event_schema"]).read_text())
+data_required = event_schema["$defs"]["data"]["required"]
+entities = catalog_contract["sources"]["musicbrainz"]["entities"]
+assert sorted(match_keys["record_keys"]) == sorted(entities) == sorted(match_keys["fixtures"])
+for entity in entities:
+    fixture_path = catalog_dir / match_keys["fixtures"][entity]
+    fixture = json.loads(fixture_path.read_text())
+    assert fixture.get("type") == "data", f"{fixture_path}: not a data event"
+    assert all(key in fixture for key in data_required), f"{fixture_path}: lacks a key event.schema.json requires"
+    promoted = catalog_contract["fixture_payloads"]["musicbrainz"][entity]
+    assert set(promoted) <= set(fixture), f"{fixture_path}: lacks keys of the promoted fixture payload: {sorted(set(promoted) - set(fixture))}"
+    absent = missing_match_keys(entity, fixture)
+    if absent:
+        raise SystemExit(f"ERROR {fixture_path.relative_to(ROOT)} lacks match keys: {', '.join(absent)}")
+    assert digest(fixture_path) == catalog_source["match_keys"]["fixtures_sha256"][entity], f"{fixture_path}: not the recorded fixture"

@@ -146,7 +146,7 @@ async def test_next_extraction_record_is_enriched_settled_and_rearms_completion(
     with patch.object(service, "CONSUMER_CANCEL_DELAY", 60):
         await service.schedule_consumer_cancellation("artists", queue)
         timer = service.consumer_cancel_tasks["artists"]
-        message = AsyncMock(body=b'{"id":"synthetic-next-run"}', routing_key="artists")
+        message = AsyncMock(body=b'{"id":"synthetic-next-run","discogs_artist_id":null,"relations":[]}', routing_key="artists")
         await handler(message)
         await asyncio.gather(timer, return_exceptions=True)
     enrich.assert_awaited_once()

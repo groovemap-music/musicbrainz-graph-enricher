@@ -1,11 +1,44 @@
 # Graph enrichment
 
 `musicbrainz-graph-enricher` updates existing GrooveMap Neo4j nodes only when a MusicBrainz
-event carries the corresponding Discogs identifier. An unmatched record is acknowledged and
-counted as `entities_skipped_no_discogs_match`; it does not create a new node. A record whose
+event carries the corresponding Discogs identifier. An unmatched record, one whose identifier is
+null, is acknowledged and counted as `entities_skipped_no_discogs_match`; it does not create a new
+node. A record that lacks the identifier key altogether is not unmatched: it is dead-lettered as a
+contract violation (see [match keys](#match-keys)). A record whose
 dump links another MusicBrainz entity to the same Discogs node is acknowledged and counted as
 `entities_skipped_ambiguous_match`, and neither entity is linked (see
 [one Discogs id, two MusicBrainz entities](#one-discogs-id-two-musicbrainz-entities)).
+
+## Match keys
+
+The producer writes every key the enricher matches on into every record, with `null` when the dump
+has no cross-reference. A missing key would otherwise read exactly like `null`, so an upstream field
+rename would have every record acked as unmatched while the service stayed healthy. The enricher
+therefore requires, before it writes anything:
+
+| Stream | Keys every record carries (null allowed) |
+| --- | --- |
+| `artists` | `discogs_artist_id`, `relations`; each entry of `relations` carries `type`, `target_type` and `direction`, and an entry whose `target_type` is `artist` also carries `target_discogs_artist_id` |
+| `labels` | `discogs_label_id` |
+| `release-groups` | `discogs_master_id` |
+| `releases` | `discogs_release_id` |
+
+A record that lacks one is rejected with `nack(requeue=False)`, so it lands in its stream's
+dead-letter queue on the first delivery, with the error log "Dead-lettering record missing
+catalog-event match keys" naming the missing keys. It counts as `failed` in
+`groovemap.pipeline.messages` and carries `error.type=ContractViolation` on
+`messaging.client.consumed.messages`. The health payload counts it in
+`enrichment_stats.contract_violations` and per stream in `contract_violations`, lists the stream in
+`contract_violation_types`, and reports `unhealthy` until the service restarts: the producer and
+this consumer disagree, and the dead-lettered records need replaying once the contract is fixed.
+
+The keys are declared in `contracts/catalog-events/v1/match-keys.json`, which
+`tests/test_match_keys.py` keeps equal to `brainzgraphinator/match_keys.py`. The full per-stream
+fixtures beside it, `contracts/catalog-events/v1/fixtures/musicbrainz-*.full.json`, are the payload
+shapes musicbrainz-ingestion's parser emits at the pinned producer commit (its `parse_mb_*_line`,
+`extract_entity_rels` and `enrich_relations`), and `just contract-check` fails when one of them
+lacks a match key. The producer's own fixtures in the promoted `contract.json` carry only a few
+display fields, so they cannot show a renamed match key.
 
 ## Node properties
 
@@ -308,8 +341,9 @@ properties and edges are authoritative in
 The health response exposes `entities_enriched`, `entities_skipped_no_discogs_match`,
 `entities_skipped_ambiguous_match`, `relationships_created`, `relationships_updated`,
 `relationships_skipped_missing_side`, `relationships_skipped_self_reference`,
-`replays_skipped_unchanged`, `records_skipped_older`, `entities_withdrawn`, and
-`relationships_withdrawn`.
+`replays_skipped_unchanged`, `records_skipped_older`, `entities_withdrawn`,
+`relationships_withdrawn`, and `contract_violations` (records dead-lettered for a missing
+[match key](#match-keys); the per-stream counts are the payload's top-level `contract_violations`).
 The service merges counters into health state after a successful Neo4j transaction and before
 acknowledging the delivery. If that acknowledgement fails, the generic error path may requeue an
 already committed delivery and a later retry may increment its counters again. These values are

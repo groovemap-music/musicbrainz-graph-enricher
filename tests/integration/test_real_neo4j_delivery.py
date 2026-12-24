@@ -91,7 +91,7 @@ async def test_run_delivery_commits_real_graph_write_before_ack(neo4j_driver: As
         await result.consume()
 
     delivery = CommitCheckingDelivery(
-        dumps({"id": mbid, "discogs_artist_id": discogs_id, "name": "Integration Artist"}),
+        dumps({"id": mbid, "discogs_artist_id": discogs_id, "name": "Integration Artist", "relations": []}),
         neo4j_driver,
         discogs_id,
         mbid,
@@ -115,7 +115,7 @@ async def test_real_driver_connection_failure_is_throttled_and_requeued(neo4j_dr
         connection_timeout=0.1,
         max_transaction_retry_time=0,
     )
-    delivery = StrictDelivery(dumps({"id": "mb-unavailable", "discogs_artist_id": "missing"}))
+    delivery = StrictDelivery(dumps({"id": "mb-unavailable", "discogs_artist_id": "missing", "relations": []}))
     backoff = OutageBackoff("integration", initial_delay=0, max_delay=0)
     try:
         with (

@@ -13,6 +13,7 @@ delivery classification and recovery behavior around those adapters.
 | --- | --- | --- |
 | Neo4j transaction succeeds | `ack` | The graph change is committed |
 | Missing or empty record `id` | `nack(requeue=False)` | Retrying an invalid identifier cannot repair it |
+| A record that lacks a catalog-event match key (`ContractViolation`; see [match keys](graph-enrichment.md#match-keys)) | `nack(requeue=False)` | The producer and this consumer disagree on the event shape; redelivery cannot add the key |
 | Malformed JSON (`JSONDecodeError`) | `nack(requeue=False)` | The same bytes fail to parse on every redelivery |
 | A JSON body that is not an object (`InvalidMessageError`) | `nack(requeue=False)` | Every catalog event is an object; redelivery cannot change the body |
 | Neo4j `ClientError` raised by the record, such as `CypherTypeError` or `ConstraintError` | `nack(requeue=False)` | Neo4j rejects the same record the same way every time |

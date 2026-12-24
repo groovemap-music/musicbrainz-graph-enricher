@@ -1646,7 +1646,7 @@ class TestMessageHandlerEdgeCases:
     async def test_graph_none_raises_runtime_error(self) -> None:
         """Message when graph is None raises RuntimeError, nacks with requeue."""
         mock_message = AsyncMock(spec=AbstractIncomingMessage)
-        mock_message.body = dumps({"id": "abc", "mbid": "abc", "discogs_artist_id": 12345})
+        mock_message.body = dumps({"id": "abc", "mbid": "abc", "discogs_artist_id": 12345, "relations": []})
 
         with patch("brainzgraphinator.brainzgraphinator.graph", None):
             await on_artist_message(mock_message)
