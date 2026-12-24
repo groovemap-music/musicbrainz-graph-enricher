@@ -7,28 +7,27 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).parent.parent
-AUTOMATION_CI_REVISION = "8e00573c94eac5e4f9a5cad6b989b51f6572fde5"
-AUTOMATION_RELEASE_REVISION = "8e00573c94eac5e4f9a5cad6b989b51f6572fde5"
 PYTHON_LIBRARIES_REVISION = "a81314453ac6d72870d415567d0fac330e5a9278"
 # Recipes beyond the shared capability vocabulary (automation docs/justfile-contract.md, "Repository-specific extensions").
 REPOSITORY_EXTENSIONS = frozenset({"hygiene"})
-# The publication-hygiene recipe copied unchanged from automation docs/interfaces.md ("Run publication hygiene locally").
-# Changing it means re-copying the documented block, not editing this one.
-HYGIENE_RECIPE_SHA256 = "0b09f84286a595276841a08ab99f3572495ce9f69f1b605807d60a9b91c063a6"
+# The publication-hygiene recipe is automation docs/interfaces.md ("Run publication hygiene locally") plus the
+# pin verification before `--fetch` (scripts/verify-automation-pin.py). Any other change means re-copying the block.
+HYGIENE_RECIPE_SHA256 = "925b486affaca6865c87782eeb8e19a6556fcb0d1e125d62a7cbbb157c9b1107"
 
 
 def test_reusable_workflows_are_immutably_pinned() -> None:
     expected = {
-        "ci.yml": ("reusable-ci.yml", AUTOMATION_CI_REVISION),
-        "release.yml": ("reusable-release.yml", AUTOMATION_RELEASE_REVISION),
+        "ci.yml": "reusable-ci.yml",
+        "release.yml": "reusable-release.yml",
     }
-    for name, (reusable_name, revision) in expected.items():
+    for name, reusable_name in expected.items():
         workflow = (ROOT / ".github" / "workflows" / name).read_text()
         refs = re.findall(
-            rf"uses: groovemap-music/automation/\.github/workflows/{reusable_name}@([^\s]+)",
+            rf"uses: groovemap-music/automation/\.github/workflows/{reusable_name}@([0-9a-f]{{40}}) # (v\d+\.\d+\.\d+)$",
             workflow,
+            re.MULTILINE,
         )
-        assert refs == [revision]
+        assert len(refs) == 1
         assert "groovemap-music/.github/" not in workflow
         assert "secrets: inherit" not in workflow
 
@@ -40,8 +39,7 @@ def test_dependabot_pull_requests_run_the_ordinary_required_ci_graph() -> None:
     assert "schedule:" in workflow
     assert "workflow_dispatch:" in workflow
     jobs = workflow.split("jobs:\n", 1)[1]
-    assert len(re.findall(r"^  [a-zA-Z0-9_-]+:\s*$", jobs, re.MULTILINE)) == 1
-    assert "jobs:\n  required:" in workflow
+    assert re.findall(r"^  ([a-zA-Z0-9_-]+):\s*$", jobs, re.MULTILINE) == ["automation-pin", "required"]
     assert "github.actor" not in workflow.lower()
     assert "dependabot" not in workflow.lower()
     assert "fallback-command" not in workflow
