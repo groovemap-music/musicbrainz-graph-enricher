@@ -124,7 +124,7 @@ Only the credential variables (`NEO4J_USERNAME`, `NEO4J_PASSWORD`, `RABBITMQ_USE
 `RABBITMQ_PASSWORD`) support the Docker secret `_FILE` convention. Host and port variables are
 read directly from the environment.
 
-Operational tuning:
+Operational tuning. Every numeric setting is validated once at startup: delays and timeouts must be integers of at least `0`, intervals and `NEO4J_BATCH_SIZE` integers of at least `1`, `NEO4J_BATCH_LINGER` a number of at least `0`, `HEALTH_PORT` an integer from `1` to `65535`. Each bad value is logged as one line naming the variable, the value and the expected form, and the process exits with status `2` without a traceback:
 
 | Variable | Default | Purpose |
 | --- | ---: | --- |
@@ -145,7 +145,7 @@ Write batching and replays (all read once at startup):
 | Variable | Default | Purpose |
 | --- | ---: | --- |
 | `NEO4J_BATCH_MODE` | `true` | Batch concurrent deliveries of one entity type into a shared `UNWIND` transaction. Any value other than `true` (case-insensitive) writes each delivery in its own transaction |
-| `NEO4J_BATCH_SIZE` | `100` | Most records in one transaction; a full batch flushes at once. Values below `1` are treated as `1` |
+| `NEO4J_BATCH_SIZE` | `100` | Most records in one transaction; a full batch flushes at once. Integer of at least `1` |
 | `NEO4J_BATCH_LINGER` | `0.05` | Seconds a batch waits for another record before it flushes. The wait restarts on each arrival, so a lone delivery is delayed by at most this long |
 | `NEO4J_SERIALIZE_FLUSHES` | `false` | `true` lets only one batch per entity type commit at a time (see [media lock contention](docs/media-family-contention.md)); batches keep filling meanwhile |
 | `MB_REPLAY_GATE` | `true` | `false` turns off the payload-hash replay gate so every event rewrites its node and re-projects its relationships and media; see [replays](docs/graph-enrichment.md#replays-of-unchanged-data) |
