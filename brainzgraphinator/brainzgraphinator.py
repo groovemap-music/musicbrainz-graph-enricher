@@ -227,6 +227,8 @@ _delivery_number: contextvars.ContextVar[int | None] = contextvars.ContextVar("m
 # Instruments follow the GrooveMap OpenTelemetry metrics conventions. `get_meter` and every
 # instrument created from it are safe no-ops when the 'otel' extra is absent or no collector
 # endpoint is configured (see common.telemetry) -- this service behaves identically either way.
+# The scope names the instrumenting Python package, so it keeps the package name; the service
+# itself is identified by the service.name resource attribute (SERVICE_NAME, set in main()).
 INSTRUMENTATION_SCOPE = "groovemap.brainzgraphinator"
 PIPELINE_SOURCE = "musicbrainz"
 PIPELINE_STORE = "neo4j"
@@ -1734,7 +1736,11 @@ async def main() -> int:
     signal.signal(signal.SIGTERM, signal_handler)
 
     setup_logging(SERVICE_NAME, log_file=Path(f"/logs/{SERVICE_NAME}.log"))
-    setup_telemetry("brainzgraphinator")
+    # The public identity, like the logs and health data; OTEL_SERVICE_NAME still overrides it.
+    # The version is passed explicitly because the runtime would otherwise look it up as a
+    # distribution named after the service, and the distribution is
+    # groovemap-musicbrainz-graph-enricher, so service.version would be dropped.
+    setup_telemetry(SERVICE_NAME, service_version=__version__)
     # Sampled from the consumer's own running loop, which is the loop every delivery is
     # handled on. Returns None with telemetry off, and shutdown_telemetry() cancels it.
     start_event_loop_monitor()
