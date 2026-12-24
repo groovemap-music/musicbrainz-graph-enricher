@@ -304,6 +304,275 @@ async def test_a_signal_without_a_dump_version_sweeps_nothing(version: Any) -> N
     assert service.completed_files == {"artists"}
 
 
+# ── Contract violations block the sweep, across restarts ─────────────────
+
+
+class StateTx(ScriptedTx):
+    """A ScriptedTx that also keeps the persisted contract-violation nodes, as Neo4j would.
+
+    The state lives on the instance, not in the service module, so resetting the module state
+    between deliveries is a restart against the same database.
+    """
+
+    def __init__(self, rules: list[tuple[str, Any]] | None = None) -> None:
+        super().__init__(rules)
+        self.state: dict[str, dict[str, Any]] = {}
+
+    @staticmethod
+    def blank() -> dict[str, Any]:
+        return {
+            "blocked": False,
+            "violation_versions": [],
+            "unversioned_violation": False,
+            "blocked_version": None,
+            "gated_version": None,
+            "gate": None,
+        }
+
+    async def run(self, query: str, **parameters: Any) -> Rows:
+        stream = parameters.get("stream")
+        state = self.state
+        if query == _projections.FLAG_CONTRACT_VIOLATION:
+            self.calls.append((query, parameters))
+            node = state.setdefault(stream, self.blank())
+            node["blocked"] = True
+            version = parameters["version"]
+            if version is None:
+                node["unversioned_violation"] = True
+            elif version not in node["violation_versions"]:
+                node["violation_versions"] = [*node["violation_versions"], version]
+            return Rows([])
+        if query == _projections.BLOCKED_STREAMS:
+            self.calls.append((query, parameters))
+            return Rows([{"stream": name} for name, node in state.items() if node["blocked"]])
+        if query == _projections.LOCK_CONTRACT_STATE:
+            self.calls.append((query, parameters))
+            return Rows([dict(state.setdefault(stream, self.blank()))])
+        if query == _projections.WRITE_CONTRACT_STATE:
+            self.calls.append((query, parameters))
+            state[stream].update({key: value for key, value in parameters.items() if key != "stream"})
+            return Rows([])
+        if query == _projections.LIFT_CONTRACT_BLOCK:
+            self.calls.append((query, parameters))
+            node = state.get(stream)
+            lifted = int(node is not None and not node["violation_versions"] and not node["unversioned_violation"])
+            if lifted:
+                node["blocked"] = False
+            return Rows([{"lifted": lifted, "remaining": int(node is not None and node["blocked"])}])
+        return await super().run(query, **parameters)
+
+
+V1, V2 = "20261201", "20261215"
+RENAMED_ARTIST = {"id": "mb-a", "discogs_id": "1", "relations": []}  # discogs_artist_id renamed upstream
+
+
+def restart() -> None:
+    """A fresh process against the same database: every in-memory trace of the violation is gone."""
+    service.contract_violations = dict.fromkeys(service.MUSICBRAINZ_DATA_TYPES, 0)
+    service.contract_blocked_streams = set()
+    service._violation_persisted = set()
+    service._pending_violations = {}
+    service._contract_state_lock = None
+
+
+def swept(tx: ScriptedTx) -> bool:
+    return bool(tx.queries("WITH n LIMIT $limit"))
+
+
+async def test_a_violation_survives_a_restart_and_blocks_the_sweep() -> None:
+    tx = StateTx(sweep_rules(proven=True, nodes=["1"], edges=["MEMBER_OF-1-2"]))
+
+    rejected = await deliver(service.on_artist_message, RENAMED_ARTIST, tx)
+    assert rejected.settlement is Settlement.REJECT
+    assert tx.state["artists"]["blocked"] is True
+    assert tx.state["artists"]["unversioned_violation"] is True  # the record carried no dump version
+
+    restart()
+    with patch.object(service, "graph", graph_with(tx)):
+        assert await service.load_contract_state() == ["artists"]
+    assert service._contract_violation_types() == ["artists"]  # health reads the persisted flag
+
+    result = await deliver(service.on_artist_message, {"type": "extraction_complete", "version": V1}, tx)
+
+    assert result.settlement is Settlement.ACK
+    assert not swept(tx)
+    assert not tx.queries("REMOVE n.mbid")
+    assert tx.state["artists"]["blocked"] is True
+    assert tx.state["artists"]["blocked_version"] == V1
+    assert tx.state["artists"]["unversioned_violation"] is False  # attributed to V1, and closed
+    assert service.completed_files == {"artists"}
+
+
+async def test_a_repeated_signal_of_the_violating_dump_does_not_sweep() -> None:
+    tx = StateTx(sweep_rules(proven=True, nodes=["1"], edges=[]))
+    await deliver(service.on_artist_message, RENAMED_ARTIST, tx)
+    await deliver(service.on_artist_message, {"type": "extraction_complete", "version": V1}, tx)
+    restart()
+
+    await deliver(service.on_artist_message, {"type": "extraction_complete", "version": V1}, tx)
+
+    assert not swept(tx)
+    assert tx.state["artists"]["blocked"] is True
+
+
+async def test_a_clean_newer_dump_sweeps_and_lifts_the_block() -> None:
+    tx = StateTx(sweep_rules(proven=True, nodes=["1"], edges=["MEMBER_OF-1-2"]))
+    await deliver(service.on_artist_message, RENAMED_ARTIST, tx)
+    await deliver(service.on_artist_message, {"type": "extraction_complete", "version": V1}, tx)
+    restart()
+    with patch.object(service, "graph", graph_with(tx)):
+        await service.load_contract_state()
+
+    await deliver(service.on_artist_message, {"type": "extraction_complete", "version": V2}, tx)
+
+    assert swept(tx)
+    assert len(tx.queries("REMOVE n.mbid")) == 1
+    assert tx.state["artists"]["blocked"] is False
+    assert service._contract_violation_types() == []
+
+
+async def test_a_violation_in_the_next_dump_keeps_it_blocked() -> None:
+    tx = StateTx(sweep_rules(proven=True, nodes=["1"], edges=[]))
+    await deliver(service.on_artist_message, RENAMED_ARTIST, tx)
+    await deliver(service.on_artist_message, {"type": "extraction_complete", "version": V1}, tx)
+
+    await deliver(service.on_artist_message, RENAMED_ARTIST, tx)  # same process: the next dump's
+    await deliver(service.on_artist_message, {"type": "extraction_complete", "version": V2}, tx)
+
+    assert not swept(tx)
+    assert tx.state["artists"]["blocked_version"] == V2
+
+
+async def test_a_rename_writes_the_state_once_per_dump() -> None:
+    tx = StateTx()
+    for _ in range(3):
+        await deliver(service.on_artist_message, RENAMED_ARTIST, tx)
+
+    assert len(tx.queries(_projections.FLAG_CONTRACT_VIOLATION)) == 1
+    assert service.contract_violations["artists"] == 3
+
+
+async def test_a_violation_recorded_after_the_gate_is_not_lifted() -> None:
+    tx = StateTx()
+    tx.state["artists"] = {**StateTx.blank(), "blocked": True, "violation_versions": [V2]}
+
+    assert await _projections.lift_contract_block(tx, "artists") is False
+    assert tx.state["artists"]["blocked"] is True
+
+
+async def test_a_violation_that_cannot_be_persisted_is_retried_not_rejected() -> None:
+    from neo4j.exceptions import ServiceUnavailable
+
+    class Unavailable(StateTx):
+        async def run(self, query: str, **parameters: Any) -> Rows:
+            if query == _projections.FLAG_CONTRACT_VIOLATION:
+                raise ServiceUnavailable("down")
+            return await super().run(query, **parameters)
+
+    result = await deliver(service.on_artist_message, RENAMED_ARTIST, Unavailable())
+
+    assert result.settlement is not Settlement.REJECT
+    assert service.contract_violations["artists"] == 0
+    assert service._pending_violations == {"artists": {None}}  # still guards the next signal
+    assert service.contract_blocked_streams == {"artists"}
+
+
+async def test_a_pending_violation_is_flushed_before_the_signal_is_decided() -> None:
+    from neo4j.exceptions import ServiceUnavailable
+
+    class FailsOnce(StateTx):
+        failed = False
+
+        async def run(self, query: str, **parameters: Any) -> Rows:
+            if query == _projections.FLAG_CONTRACT_VIOLATION and not self.failed:
+                self.failed = True
+                raise ServiceUnavailable("down")
+            return await super().run(query, **parameters)
+
+    tx = FailsOnce(sweep_rules(proven=True, nodes=["1"], edges=[]))
+    await deliver(service.on_artist_message, RENAMED_ARTIST, tx)  # requeued; its retry is behind the signal
+
+    result = await deliver(service.on_artist_message, {"type": "extraction_complete", "version": V1}, tx)
+
+    assert result.settlement is Settlement.ACK
+    assert not swept(tx)
+    assert tx.state["artists"]["blocked_version"] == V1
+    assert service._pending_violations == {"artists": set()}
+
+
+async def test_a_signal_whose_pending_violation_cannot_be_flushed_is_retried() -> None:
+    from neo4j.exceptions import ServiceUnavailable
+
+    class Unavailable(StateTx):
+        async def run(self, query: str, **parameters: Any) -> Rows:
+            if query == _projections.FLAG_CONTRACT_VIOLATION:
+                raise ServiceUnavailable("down")
+            return await super().run(query, **parameters)
+
+    tx = Unavailable(sweep_rules(proven=True, nodes=["1"], edges=[]))
+    await deliver(service.on_artist_message, RENAMED_ARTIST, tx)
+
+    result = await deliver(service.on_artist_message, {"type": "extraction_complete", "version": V1}, tx)
+
+    assert result.settlement is not Settlement.ACK
+    assert not swept(tx)
+    assert "artists" not in service.completed_files
+
+
+async def test_a_violation_is_attributed_to_its_records_dump() -> None:
+    """A record of the next dump, handled before this dump's signal, blocks the next dump only."""
+    tx = StateTx(sweep_rules(proven=True, nodes=["1"], edges=[]))
+    await deliver(service.on_artist_message, {**RENAMED_ARTIST, "dump_version": V2}, tx)
+
+    await deliver(service.on_artist_message, {"type": "extraction_complete", "version": V1}, tx)
+    assert swept(tx)
+    assert tx.state["artists"]["violation_versions"] == [V2]
+
+    restart()
+    sweeps = len(tx.queries("WITH n LIMIT $limit"))
+    await deliver(service.on_artist_message, {"type": "extraction_complete", "version": V2}, tx)
+    assert len(tx.queries("WITH n LIMIT $limit")) == sweeps
+    assert tx.state["artists"]["blocked_version"] == V2
+
+
+async def test_an_older_signal_neither_sweeps_nor_closes_a_newer_violation() -> None:
+    tx = StateTx(sweep_rules(proven=True, nodes=["1"], edges=[]))
+    await deliver(service.on_artist_message, {"type": "extraction_complete", "version": V2}, tx)
+    await deliver(service.on_artist_message, {**RENAMED_ARTIST, "dump_version": "20270101"}, tx)
+    sweeps = len(tx.queries("WITH n LIMIT $limit"))
+
+    result = await deliver(service.on_artist_message, {"type": "extraction_complete", "version": V1}, tx)
+
+    assert result.settlement is Settlement.ACK
+    assert len(tx.queries("WITH n LIMIT $limit")) == sweeps
+    assert tx.state["artists"]["violation_versions"] == ["20270101"]
+    assert tx.state["artists"]["gated_version"] == V2
+
+
+async def test_a_retried_signal_keeps_its_decision_and_a_later_dumps_violation() -> None:
+    """A signal requeued after a failed sweep comes back behind the next dump's records."""
+    tx = StateTx(sweep_rules(proven=True, nodes=["1"], edges=[]))
+    tx.state["artists"] = {**StateTx.blank(), "gated_version": V1, "gate": "sweep"}  # V1 decided, then its sweep failed
+    await deliver(service.on_artist_message, RENAMED_ARTIST, tx)  # V2's record, no dump version
+
+    await deliver(service.on_artist_message, {"type": "extraction_complete", "version": V1}, tx)
+    assert swept(tx)
+    assert tx.state["artists"]["unversioned_violation"] is True  # not taken by V1's retry
+
+    sweeps = len(tx.queries("WITH n LIMIT $limit"))
+    await deliver(service.on_artist_message, {"type": "extraction_complete", "version": V2}, tx)
+    assert len(tx.queries("WITH n LIMIT $limit")) == sweeps
+
+
+async def test_a_contract_violation_on_another_stream_does_not_stop_this_sweep() -> None:
+    tx = StateTx(sweep_rules(proven=True, nodes=[], edges=[]))
+    tx.state["releases"] = {**StateTx.blank(), "blocked": True, "unversioned_violation": True}
+
+    await deliver(service.on_label_message, {"type": "extraction_complete", "version": V1}, tx)
+
+    assert len(tx.queries("WITH n LIMIT $limit")) == 2  # both passes of the labels sweep ran
+
+
 async def test_a_failed_sweep_requeues_the_signal_without_completing_the_stream() -> None:
     class Failing(ScriptedTx):
         async def run(self, query: str, **parameters: Any) -> Rows:  # noqa: ARG002

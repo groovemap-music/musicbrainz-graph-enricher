@@ -473,6 +473,139 @@ class Match(StrEnum):
     AMBIGUOUS = "entities_skipped_ambiguous_match"  # its dump links another MBID to the same node
 
 
+# ── Contract-violation state ─────────────────────────────────────────────
+#
+# A record dead-lettered for a missing match key (see match_keys) never stamps its node with the
+# dump, so the extraction_complete sweep would withdraw data the dump still has: under a producer
+# field rename, every node of the stream. Whether a stream is in that state must survive a restart,
+# because the violation also turns health unhealthy and an orchestrator may restart the service for
+# it. It is kept in the graph the sweep reads, one node per stream:
+#
+#   (:MusicBrainzEnricherState {stream})
+#     .blocked                the stream's sweep is blocked and health is unhealthy
+#     .violation_versions     dump versions of dead-lettered records no signal has closed yet
+#     .unversioned_violation  a dead-lettered record carried no usable dump version
+#     .blocked_version        the newest dump whose extraction_complete skipped the sweep
+#     .gated_version, .gate   the newest extraction_complete decided, and what was decided
+#
+# A violation is attributed to its record's dump version. A record without one is attributed to
+# the next extraction_complete of its stream, which on a stream's queue follows the dump's records.
+# A signal older than the newest decided one changes nothing and sweeps nothing, and a redelivery
+# of the decided signal reuses its decision, so neither can close a newer dump's violation. The
+# block lifts only after a newer dump with no violation has swept, and only if no violation of a
+# later dump has been recorded meanwhile. Reads tolerate a duplicate node (MERGE without a
+# uniqueness constraint can race across processes) by aggregating every match.
+
+CONTRACT_STATE_LABEL = "MusicBrainzEnricherState"
+
+FLAG_CONTRACT_VIOLATION = (
+    f"MERGE (s:{CONTRACT_STATE_LABEL} {{stream: $stream}}) "
+    "ON CREATE SET s.first_violation_at = $now "
+    "WITH s, coalesce(s.violation_versions, []) AS versions "
+    "SET s.blocked = true, s.last_violation_at = $now, "
+    "s.violation_versions = CASE WHEN $version IS NULL OR $version IN versions THEN versions ELSE versions + $version END, "
+    "s.unversioned_violation = coalesce(s.unversioned_violation, false) OR $version IS NULL"
+)
+BLOCKED_STREAMS = f"MATCH (s:{CONTRACT_STATE_LABEL}) WHERE s.blocked RETURN DISTINCT s.stream AS stream"
+# The no-op write takes the node's write lock before the read, so a violation committed by a
+# concurrent delivery cannot land between the read and the write below and be lost.
+LOCK_CONTRACT_STATE = (
+    f"MERGE (s:{CONTRACT_STATE_LABEL} {{stream: $stream}}) "
+    "SET s._lock = true REMOVE s._lock "
+    "RETURN coalesce(s.blocked, false) AS blocked, coalesce(s.violation_versions, []) AS violation_versions, "
+    "coalesce(s.unversioned_violation, false) AS unversioned_violation, s.blocked_version AS blocked_version, "
+    "s.gated_version AS gated_version, s.gate AS gate"
+)
+WRITE_CONTRACT_STATE = (
+    f"MATCH (s:{CONTRACT_STATE_LABEL} {{stream: $stream}}) "
+    "SET s.blocked = $blocked, s.violation_versions = $violation_versions, s.unversioned_violation = $unversioned_violation, "
+    "s.blocked_version = $blocked_version, s.gated_version = $gated_version, s.gate = $gate"
+)
+# A violation recorded after the gate (a later dump's, or a redelivered record of this one) keeps it.
+LIFT_CONTRACT_BLOCK = (
+    f"MATCH (s:{CONTRACT_STATE_LABEL} {{stream: $stream}}) "
+    "WHERE size(coalesce(s.violation_versions, [])) = 0 AND NOT coalesce(s.unversioned_violation, false) "
+    "SET s.blocked = false, s.lifted_at = $now "
+    f"WITH count(*) AS lifted OPTIONAL MATCH (rest:{CONTRACT_STATE_LABEL} {{stream: $stream}}) WHERE rest.blocked "
+    "RETURN lifted, count(rest) AS remaining"
+)
+
+
+class SweepGate(StrEnum):
+    """What a stream's extraction_complete may do, given its persisted contract-violation state."""
+
+    SWEEP = "sweep"  # not blocked
+    SWEEP_AND_CLEAR = "sweep_and_clear"  # blocked by an older dump; this newer one was clean
+    SKIP_VIOLATIONS = "skip_violations"  # this dump dead-lettered a record
+    SKIP_REPEAT = "skip_repeat"  # a redelivery of a signal that already skipped
+    SKIP_STALE = "skip_stale"  # older than a signal already decided
+
+
+SKIPPED_GATES = frozenset({SweepGate.SKIP_VIOLATIONS, SweepGate.SKIP_REPEAT, SweepGate.SKIP_STALE})
+
+
+async def flag_contract_violation(tx: Any, data_type: str, version: str | None) -> None:
+    """Record that this stream dead-lettered a record of dump `version` (None: not known)."""
+    await tx.run(FLAG_CONTRACT_VIOLATION, stream=data_type, version=version, now=datetime.now(UTC).isoformat())
+
+
+async def blocked_streams(tx: Any) -> list[str]:
+    """The streams whose withdrawal sweep is blocked by a contract violation."""
+    result = await tx.run(BLOCKED_STREAMS)
+    return sorted({str(row["stream"]) async for row in result})
+
+
+def _newest(values: Any) -> str | None:
+    present = [str(value) for value in values if value is not None]
+    return max(present) if present else None
+
+
+async def gate_withdrawal(tx: Any, data_type: str, version: str) -> SweepGate:
+    """Decide whether dump `version`'s extraction_complete may sweep, and close the dump's violations."""
+    rows = [row async for row in await tx.run(LOCK_CONTRACT_STATE, stream=data_type)]
+    blocked = any(row["blocked"] for row in rows)
+    versions = sorted({str(v) for row in rows for v in row["violation_versions"]})
+    unversioned = any(row["unversioned_violation"] for row in rows)
+    blocked_version = _newest(row["blocked_version"] for row in rows)
+    gated_version = _newest(row["gated_version"] for row in rows)
+    decided = next((row["gate"] for row in rows if row["gated_version"] == gated_version and row["gate"]), None)
+
+    if gated_version is not None and version < gated_version:
+        return SweepGate.SKIP_STALE
+    if version == gated_version and decided is not None:
+        gate = SweepGate(decided)
+        if gate in SKIPPED_GATES:
+            return SweepGate.SKIP_REPEAT
+        if version not in versions:
+            return gate  # a retry of an approved sweep; a later dump's violations stay open
+        # A redelivered record of this dump violated after its signal was first decided.
+        gate, unversioned_left = SweepGate.SKIP_VIOLATIONS, unversioned
+    elif version in versions or unversioned:
+        gate, unversioned_left = SweepGate.SKIP_VIOLATIONS, False  # the unversioned ones end here
+    else:
+        gate, unversioned_left = (SweepGate.SWEEP_AND_CLEAR if blocked else SweepGate.SWEEP), False
+    if gate is SweepGate.SKIP_VIOLATIONS:
+        blocked, blocked_version = True, _newest([blocked_version, version])
+    await tx.run(
+        WRITE_CONTRACT_STATE,
+        stream=data_type,
+        blocked=blocked,
+        violation_versions=[v for v in versions if v > version],
+        unversioned_violation=unversioned_left,
+        blocked_version=blocked_version,
+        gated_version=version,
+        gate=gate.value,
+    )
+    return gate
+
+
+async def lift_contract_block(tx: Any, data_type: str) -> bool:
+    """Unblock the stream unless a newer violation was recorded; return whether it is unblocked."""
+    result = await tx.run(LIFT_CONTRACT_BLOCK, stream=data_type, now=datetime.now(UTC).isoformat())
+    row = await result.single()
+    return row is None or int(row["remaining"]) == 0
+
+
 # ── One Discogs id, two MusicBrainz entities ─────────────────────────────
 #
 # Nothing upstream makes the Discogs id unique: the producer takes the first Discogs URL of each

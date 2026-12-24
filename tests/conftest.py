@@ -170,8 +170,12 @@ def isolated_consumer_recovery(monkeypatch: pytest.MonkeyPatch):
 
 @pytest.fixture(autouse=True)
 def isolated_contract_violations(monkeypatch: pytest.MonkeyPatch):
-    """Start every test with no contract violations: one keeps health unhealthy until restart."""
+    """Start every test with no contract violations, persisted or in memory (a fresh process)."""
     import brainzgraphinator.brainzgraphinator as service
 
     monkeypatch.setattr(service, "contract_violations", dict.fromkeys(service.MUSICBRAINZ_DATA_TYPES, 0))
+    monkeypatch.setattr(service, "contract_blocked_streams", set())
+    monkeypatch.setattr(service, "_violation_persisted", set())
+    monkeypatch.setattr(service, "_pending_violations", {})
+    monkeypatch.setattr(service, "_contract_state_lock", None)
     yield

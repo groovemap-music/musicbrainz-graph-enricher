@@ -201,7 +201,8 @@ metrics conventions (`source=musicbrainz`, `store=neo4j`):
 deliberately left unenriched rather than treated as an error (see [Data flow](#data-flow)). A
 record that lacks the Discogs id key, or another key the enricher matches on, is a contract
 violation instead: it is dead-lettered, counted as `failed` with `error.type=ContractViolation`,
-and keeps health `unhealthy` (see [match keys](docs/graph-enrichment.md#match-keys)).
+and keeps health `unhealthy` and the stream's withdrawal sweep blocked, across restarts, until a
+newer dump completes clean (see [match keys](docs/graph-enrichment.md#match-keys)).
 `groovemap.pipeline.batch.size` records the number of records each flush wrote, up to
 `NEO4J_BATCH_SIZE`; it is always `1` with `NEO4J_BATCH_MODE=false`. A batch that fails for a
 non-transient reason is recorded as one `failed` flush, and the one-record rewrites that follow

@@ -76,9 +76,11 @@ The driver answers that probe from its last healthy verdict for up to 30 s, so a
 recovery timeout reconnects and the service reports `healthy` again.
 
 A started service is `unhealthy` while `consumer_alarm_types` is non-empty or a consumer recovery
-is pending, or while `contract_violation_types` is non-empty (a stream dead-lettered a record that
-lacks a [match key](graph-enrichment.md#match-keys) since the service started). An incomplete stream is alarmed when its consumer is missing after
-messages have flowed or after the `STARTUP_IDLE_TIMEOUT` registration grace period, or when it never received a
-delivery after every sibling stream completed; see
+is pending, or while `contract_violation_types` is non-empty: a stream dead-lettered a record that
+lacks a [match key](graph-enrichment.md#match-keys), and no newer dump of it has completed clean
+since. That state is persisted in Neo4j and survives a restart. An incomplete stream is alarmed when
+its consumer is missing after messages have flowed or after the `STARTUP_IDLE_TIMEOUT`
+registration grace period, or when it never received a delivery after every sibling stream
+completed; see
 [stuck-state recovery](consumer-cancellation.md#stuck-state-recovery). Otherwise a started
 service is healthy, including a completed idle run.

@@ -232,9 +232,10 @@ async def test_a_violation_is_recorded_in_the_consumed_message_metric(collector:
 # ── Health ───────────────────────────────────────────────────────────────
 
 
-def test_a_contract_violation_keeps_the_service_unhealthy() -> None:
+def test_a_persisted_contract_violation_keeps_the_service_unhealthy() -> None:
     with service_state(graph=neo4j_driver(), consumers=ALL_CONSUMERS, started=True):
         assert get_health()["status"] == "healthy"
+        service.contract_blocked_streams.add("releases")
         service.contract_violations["releases"] = 3
         data = get_health()
 
@@ -242,6 +243,16 @@ def test_a_contract_violation_keeps_the_service_unhealthy() -> None:
     assert data["contract_violation_types"] == ["releases"]
     assert data["contract_violations"]["releases"] == 3
     assert data["current_task"].startswith("CONTRACT VIOLATION")
+
+
+def test_health_follows_the_persisted_flag_not_the_process_count() -> None:
+    """A count from earlier in this process, once a clean dump lifted the block, is history."""
+    with service_state(graph=neo4j_driver(), consumers=ALL_CONSUMERS, started=True):
+        service.contract_violations["labels"] = 2
+        data = get_health()
+
+    assert data["status"] == "healthy"
+    assert data["contract_violation_types"] == []
 
 
 @pytest.mark.asyncio

@@ -1786,6 +1786,35 @@ class TestMainNeo4jFailure:
         error_calls = str(mock_logger.error.call_args_list)
         assert "Neo4j" in error_calls or "Failed" in error_calls
 
+    @pytest.mark.asyncio
+    @patch("brainzgraphinator.brainzgraphinator.signal.signal")
+    @patch("brainzgraphinator.brainzgraphinator.setup_logging")
+    @patch("brainzgraphinator.brainzgraphinator.HealthServer")
+    @patch("brainzgraphinator.brainzgraphinator.BrainzgraphinatorConfig.from_env")
+    @patch("brainzgraphinator.brainzgraphinator.AsyncResilientNeo4jDriver")
+    async def test_main_gives_up_when_the_contract_state_cannot_be_read(
+        self,
+        mock_neo4j_class: MagicMock,
+        mock_from_env: MagicMock,
+        mock_health_server: MagicMock,
+        _mock_setup_logging: MagicMock,
+        _mock_signal: MagicMock,
+    ) -> None:
+        """Without the persisted violation state a later sweep could strip a blocked stream."""
+        mock_health_server.return_value = MagicMock()
+        mock_from_env.return_value = MagicMock()
+        mock_neo4j_class.return_value = neo4j_driver()
+
+        with (
+            patch.dict("os.environ", {"STARTUP_DELAY": "0"}),
+            patch("brainzgraphinator.brainzgraphinator.split_shared_memberships", AsyncMock(return_value=0)),
+            patch("brainzgraphinator.brainzgraphinator.load_contract_state", AsyncMock(side_effect=RuntimeError("boom"))),
+            patch("brainzgraphinator.brainzgraphinator.logger") as mock_logger,
+        ):
+            assert await main() == bgmod.EXIT_STARTUP_FAILED
+
+        assert "contract-violation state" in str(mock_logger.error.call_args_list)
+
 
 class TestMainAmqpRetryExhausted:
     """Test main() when all RabbitMQ connection retry attempts are exhausted."""

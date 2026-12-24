@@ -325,3 +325,106 @@ async def test_a_record_redelivered_behind_the_signal_is_restored(neo4j_driver: 
     assert restored["mbid"] == "mbid-A"
     assert restored["mb_dump_version"] == NEW
     assert restored["mb_hash"].startswith("v1:")
+
+
+# ── A contract violation blocks the sweep, across a restart ──────────────
+
+
+class Rejectable(Delivery):
+    def __init__(self, body: dict[str, Any]) -> None:
+        super().__init__(body)
+        self.settlements: list[bool] = []
+
+    async def nack(self, *, requeue: bool) -> None:
+        self.settlements.append(requeue)
+
+
+def restart() -> None:
+    """A fresh process against the same database: every in-memory trace of the violation is gone."""
+    service.contract_violations = dict.fromkeys(service.MUSICBRAINZ_DATA_TYPES, 0)
+    service.contract_blocked_streams = set()
+    service._violation_persisted = set()
+    service._pending_violations = {}
+    service._contract_state_lock = None
+    service._write_batchers.clear()
+
+
+async def contract_state(driver: AsyncDriver) -> list[dict[str, Any]]:
+    return await run(
+        driver,
+        f"MATCH (s:{service._projections.CONTRACT_STATE_LABEL}) "
+        "RETURN s.stream AS stream, s.blocked AS blocked, s.blocked_version AS blocked_version, s.unversioned_violation AS unversioned",
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_rename_blocks_the_sweep_across_a_restart_until_a_clean_dump(neo4j_driver: AsyncDriver, batched: bool) -> None:
+    await deliver(neo4j_driver, batched, "artists", artist("mbid-A", "1", OLD), artist("mbid-B", "2", OLD))
+    await complete(neo4j_driver, "artists", OLD)
+
+    # Dump NEW: the producer renamed discogs_artist_id, so every record is dead-lettered.
+    renamed = [
+        Rejectable({"id": mbid, "discogs_id": discogs_id, "dump_version": NEW, "relations": []})
+        for mbid, discogs_id in [("mbid-A", "1"), ("mbid-B", "2")]
+    ]
+    with (
+        patch.object(service, "shutdown_requested", False),
+        patch.object(service, "graph", neo4j_driver),
+        patch.object(service, "BATCH_MODE", batched),
+    ):
+        results = await asyncio.gather(*(service.on_artist_message(delivery) for delivery in renamed))  # type: ignore[arg-type]
+    assert [result.error_type for result in results] == ["ContractViolation"] * 2
+    assert [delivery.settlements for delivery in renamed] == [[False], [False]]
+
+    # The violation made health unhealthy; an orchestrator restarts the service for it.
+    restart()
+    with patch.object(service, "graph", neo4j_driver):
+        assert await service.load_contract_state() == ["artists"]
+    assert service._contract_violation_types() == ["artists"]
+
+    await complete(neo4j_driver, "artists", NEW)
+    props = await mb_properties(neo4j_driver)
+    assert props["1"]["mbid"] == "mbid-A"  # not withdrawn: the dump still has both artists
+    assert props["2"]["mbid"] == "mbid-B"
+    assert await contract_state(neo4j_driver) == [{"stream": "artists", "blocked": True, "blocked_version": NEW, "unversioned": False}]
+
+    # A repeat of NEW's signal after another restart still sweeps nothing.
+    restart()
+    await complete(neo4j_driver, "artists", NEW)
+    assert (await mb_properties(neo4j_driver))["2"]["mbid"] == "mbid-B"
+
+    # Dump NEWER, from a fixed producer, no longer has artist 2: it sweeps and lifts the block.
+    restart()
+    with patch.object(service, "graph", neo4j_driver):
+        await service.load_contract_state()
+    await deliver(neo4j_driver, batched, "artists", artist("mbid-A", "1", NEWER))
+    await complete(neo4j_driver, "artists", NEWER)
+    props = await mb_properties(neo4j_driver)
+    assert props["1"]["mb_dump_version"] == NEWER
+    assert props["2"] == {}
+    assert [row["blocked"] for row in await contract_state(neo4j_driver)] == [False]
+    assert service._contract_violation_types() == []
+
+
+@pytest.mark.asyncio
+async def test_a_versioned_violation_blocks_its_own_dump_and_an_older_signal_changes_nothing(neo4j_driver: AsyncDriver) -> None:
+    await deliver(neo4j_driver, True, "artists", artist("mbid-A", "1", OLD), artist("mbid-B", "2", OLD))
+    await complete(neo4j_driver, "artists", OLD)
+    await deliver(neo4j_driver, True, "artists", artist("mbid-A", "1", NEW), artist("mbid-B", "2", NEW))
+
+    # A record of dump NEWER, handled before NEW's signal, is dead-lettered: it blocks NEWER, not NEW.
+    early = Rejectable({"id": "mbid-B", "discogs_id": "2", "dump_version": NEWER, "relations": []})
+    with patch.object(service, "shutdown_requested", False), patch.object(service, "graph", neo4j_driver):
+        assert (await service.on_artist_message(early)).error_type == "ContractViolation"  # type: ignore[arg-type]
+        await service.on_artist_message(Rejectable({"id": "mbid-C", "discogs_id": "3", "dump_version": NEWER, "relations": []}))  # type: ignore[arg-type]
+    state = await run(neo4j_driver, f"MATCH (s:{service._projections.CONTRACT_STATE_LABEL}) RETURN s.violation_versions AS v")
+    assert state == [{"v": [NEWER]}]  # recorded once
+
+    await complete(neo4j_driver, "artists", NEW)  # clean: sweeps (nothing is stale) and keeps NEWER's violation
+    assert (await mb_properties(neo4j_driver))["2"]["mb_dump_version"] == NEW
+
+    restart()
+    await complete(neo4j_driver, "artists", OLD)  # a late, older signal: no sweep, no state change
+    await complete(neo4j_driver, "artists", NEWER)
+    assert (await mb_properties(neo4j_driver))["2"]["mbid"] == "mbid-B"  # NEWER dead-lettered it: kept
+    assert await contract_state(neo4j_driver) == [{"stream": "artists", "blocked": True, "blocked_version": NEWER, "unversioned": False}]

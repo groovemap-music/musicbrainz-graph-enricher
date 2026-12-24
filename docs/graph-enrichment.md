@@ -28,9 +28,41 @@ dead-letter queue on the first delivery, with the error log "Dead-lettering reco
 catalog-event match keys" naming the missing keys. It counts as `failed` in
 `groovemap.pipeline.messages` and carries `error.type=ContractViolation` on
 `messaging.client.consumed.messages`. The health payload counts it in
-`enrichment_stats.contract_violations` and per stream in `contract_violations`, lists the stream in
-`contract_violation_types`, and reports `unhealthy` until the service restarts: the producer and
-this consumer disagree, and the dead-lettered records need replaying once the contract is fixed.
+`enrichment_stats.contract_violations` and per stream in `contract_violations` (both since the
+process started).
+
+Each violation is also persisted, before the delivery is rejected, on a
+`(:MusicBrainzEnricherState {stream})` node in the same Neo4j database: the record's dump version
+when it carries one, or a flag when it does not. The service writes it once per stream and dump.
+If the write fails, the delivery is retried and the violation stays pending in memory; the
+stream's next `extraction_complete` writes it first, and is itself retried if it cannot. While the
+node is `blocked`:
+
+- the health payload lists the stream in `contract_violation_types` and reports `unhealthy`. The
+  service reads the nodes at startup, so a restart, including one an orchestrator makes because
+  of this status, does not clear it;
+- an `extraction_complete` whose dump dead-lettered a record skips the
+  [withdrawal sweep](#dump-versions-and-withdrawal) and logs "Skipping the withdrawal sweep" at
+  error level. A dead-lettered record never stamped its node with the dump, so the sweep would
+  withdraw data the dump still has: under a field rename, every node of the stream. The skipped
+  dump is recorded as `blocked_version`.
+
+A violation belongs to its record's dump version. A record without one (the pinned producer does
+not stamp `dump_version` yet) belongs to the stream's next `extraction_complete`, which on the
+stream's queue follows the dump's records. The node also records the newest signal decided
+(`gated_version`, `gate`): a redelivery of that signal repeats its decision, and an older signal
+arriving late sweeps nothing and changes nothing, so neither can close a newer dump's violation.
+
+The block lifts by itself when a newer dump of the stream completes without a violation: its
+`extraction_complete` sweeps as usual, then sets `blocked` to false unless a later dump's violation
+was recorded in the meantime, and health turns healthy. To lift it by hand, for example after the
+producer was fixed and the same dump was re-published, replay or discard the stream's dead-letter
+queue first, then run this and restart the service so health rereads it:
+
+```cypher
+MATCH (s:MusicBrainzEnricherState {stream: 'artists'})
+SET s.blocked = false, s.violation_versions = [], s.unversioned_violation = false
+```
 
 The keys are declared in `contracts/catalog-events/v1/match-keys.json`, which
 `tests/test_match_keys.py` keeps equal to `brainzgraphinator/match_keys.py`. The full per-stream
