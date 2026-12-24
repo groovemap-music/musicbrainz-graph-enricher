@@ -7,27 +7,49 @@ Discogs identifier are deliberately skipped.
 
 ## Quick start
 
-You need Docker, [mise](https://mise.jdx.dev), a running RabbitMQ that receives the
-`musicbrainz-ingestion` catalog events, and a Neo4j graph that already holds GrooveMap
-`Artist`, `Label`, `Master`, and `Release` nodes.
+**To run GrooveMap, use the [deployment repository](https://github.com/groovemap-music/deployment).**
+It provides the RabbitMQ broker, the Neo4j graph and the other services this one depends on, and
+runs this service from the published image. This section is for working on the enricher itself.
+
+Published image: `ghcr.io/groovemap-music/musicbrainz-graph-enricher`, one tag per release
+(`v<version>`, for example `v0.6.1`; the release workflow publishes no `latest` tag). Pin the
+multi-platform index digest in production.
+
+### See it work: `just demo`
 
 ```bash
 mise install              # pinned Python, uv, just, and gitleaks
 just setup                # install locked dependencies
+just demo                 # throwaway Neo4j and RabbitMQ, two seeded nodes, one fixture event
+```
+
+`just demo` starts a disposable loopback-only Neo4j and RabbitMQ, seeds two `Artist` nodes (Discogs
+ids `1001` and `1002`), starts the service, publishes one `artists` event that names `1001`, and
+prints what the graph holds: `1001` is enriched with the fixture's MusicBrainz data and `1002` is
+untouched. It pulls nothing, so both images must already be present: set `DEMO_NEO4J_IMAGE` and
+`DEMO_RABBITMQ_IMAGE` (an image ID works) if yours differ from the defaults in `scripts/demo.sh`.
+The containers are removed when it exits.
+
+### Run it against your own services
+
+You need Docker, [mise](https://mise.jdx.dev), a running RabbitMQ that receives the
+`musicbrainz-ingestion` catalog events, and a Neo4j graph that already holds GrooveMap
+`Artist`, `Label`, `Master`, and `Release` nodes. The deployment repository sets these up.
+
+```bash
 just check                # format, lint, types, tests, and packaging checks (no services needed)
 just image                # build musicbrainz-graph-enricher:local (needs network access)
 
-docker run --rm -p 8001:8001 \
-  -e NEO4J_HOST=neo4j -e NEO4J_USERNAME=neo4j -e NEO4J_PASSWORD=change-me \
-  -e RABBITMQ_HOST=rabbitmq \
-  musicbrainz-graph-enricher:local
+cp .env.example .env      # then replace the placeholder credentials and hosts
+docker run --rm -p 8001:8001 --env-file .env musicbrainz-graph-enricher:local
 
 curl -i http://localhost:8001/health
 ```
 
-Replace the hostnames and credentials with your own, and attach the container to the Docker
-network that can reach both services. RabbitMQ credentials default to `groovemap` / `groovemap`;
-set `RABBITMQ_USERNAME` and `RABBITMQ_PASSWORD` if yours differ. `just image` needs network
+`.env.example` lists every variable the service reads, with safe placeholders (no secrets): the
+required Neo4j settings are uncommented and the optional ones show their defaults. Attach the
+container to the Docker network that can reach both services. RabbitMQ credentials default to
+`groovemap` / `groovemap`. `just image` needs network
 access because it fetches the pinned `groovemap-runtime` source. The health endpoint answers
 `503` with status `starting` until Neo4j has answered a query and a consumer is registered for
 every entity stream, then `200` `healthy`. It answers `503` `unhealthy` while the Neo4j driver's
