@@ -73,6 +73,6 @@ statements and passes now; the prune race test still passes.
 
 ## Spike gm-musicbrainz-graph-enricher-569
 
-Confirmed before adding any genre statement: `docs/tag-mapping-spike.md` records that spike as
+Confirmed before adding any genre statement: the tag-mapping spike write-up (archived in the design repository, `docs/spikes/mb-tag-mapping`; last commit here `bff27ea`) records that spike as
 **blocked, with no GO/NO-GO verdict** (no tag-bearing corpus, no labels, no measured cost). No genre
 or style statements were added, and none should be until it produces a verdict.

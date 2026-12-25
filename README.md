@@ -306,7 +306,10 @@ so it starts with the package name.
 - [Integration testing](docs/integration-testing.md)
 - [Release compliance](docs/release-compliance.md)
 - [History rewrite approval gate](docs/history-rewrite-gate.md)
-- [MusicBrainz tag mapping](docs/tag-mapping-spike.md) (spike; GO for an offline reviewed lookup)
+
+## Archived spike
+
+The MusicBrainz tag-mapping spike (verdict: GO for an offline reviewed lookup) now lives in the design repository at [`docs/spikes/mb-tag-mapping`](https://github.com/groovemap-music/design/tree/main/docs/spikes/mb-tag-mapping). Its last commit in this repository is `bff27ea`. The link resolves once design's epic is on main.
 
 ## License
 
