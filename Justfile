@@ -7,7 +7,7 @@ setup:
     just hygiene --fetch
     uv sync --dev --frozen
 
-source-check: format-check lint contract-check
+source-check: format-check lint contract-check tree-check
 
 format-check:
     uv run ruff format --check .
@@ -17,6 +17,9 @@ lint:
 
 contract-check:
     uv run python scripts/check-contracts.py
+
+tree-check:
+    uv run python scripts/check-service-tree.py
 
 secret-scan:
     gitleaks git --redact --no-banner
