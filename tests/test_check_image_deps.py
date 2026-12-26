@@ -64,3 +64,20 @@ def test_matching_environment_passes() -> None:
 )
 def test_mismatched_environment_fails(installed: list[tuple[str, str]], message: str) -> None:
     assert any(message in error for error in check.compare(LOCKED, installed))
+
+
+def test_an_image_is_inspected_offline_through_its_venv_interpreter() -> None:
+    command = check.listing_command("musicbrainz-graph-enricher:local", None)
+
+    assert command[:5] == ("docker", "run", "--rm", "--network", "none")
+    assert "/app/.venv/bin/python" in command
+    assert "musicbrainz-graph-enricher:local" in command
+
+
+def test_a_local_venv_is_inspected_through_its_own_interpreter_in_isolated_mode() -> None:
+    assert check.listing_command(None, "venv/bin/python") == ("venv/bin/python", "-I", "-c", check.LIST_INSTALLED)
+
+
+def test_a_target_is_required() -> None:
+    with pytest.raises(ValueError, match="--python"):
+        check.listing_command(None, None)

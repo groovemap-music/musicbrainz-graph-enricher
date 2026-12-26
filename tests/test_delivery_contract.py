@@ -12,7 +12,7 @@ import pytest
 from common import DEFAULT_MAX_REQUEUES, MIN_PACED_WAIT_S, DeliveryResult, OutageBackoff, Settlement
 from common.outage_backoff import DEFAULT_INITIAL_DELAY
 from meteorjson import dumps
-from neo4j.exceptions import ServiceUnavailable
+from neo4j.exceptions import Neo4jError, ServiceUnavailable
 
 import brainzgraphinator.brainzgraphinator as service
 from tests.neo4j_doubles import neo4j_transaction
@@ -83,18 +83,110 @@ async def test_strict_delivery_rejects_missing_id() -> None:
     assert delivery.settlements == [("nack", False)]
 
 
+def server_error(code: str) -> Neo4jError:
+    """A Neo4j error as the driver builds it from a server FAILURE message with this code."""
+    return Neo4jError._hydrate_neo4j(code=code, message="rejected by test server")
+
+
 @pytest.mark.asyncio
-async def test_strict_delivery_paces_an_unknown_failure_before_requeue() -> None:
-    delivery = StrictDelivery(b"not-json")
+async def test_strict_delivery_paces_an_unknown_failure_before_requeue(sample_artist_record: dict[str, Any]) -> None:
+    delivery = StrictDelivery(dumps(sample_artist_record))
     wait = AsyncMock()
     with (
         patch.object(service, "shutdown_requested", False),
+        patch.object(service, "graph", _writing_driver(RuntimeError("unexpected"))),
         patch.object(service.outage_backoff, "wait", wait),
     ):
         result = await service.on_artist_message(delivery)  # type: ignore[arg-type]
 
-    assert result.settlement is Settlement.REQUEUE
-    assert result.error_type is not None
+    assert result == DeliveryResult(Settlement.REQUEUE, "failed", "RuntimeError")
+    assert delivery.settlements == [("nack", True)]
+    wait.assert_awaited_once()
+
+
+@pytest.mark.parametrize(
+    ("body", "error_type"),
+    [
+        (b"not-json", "JSONDecodeError"),
+        (b'{"id": "truncated', "JSONDecodeError"),
+        (b"[]", "InvalidMessageError"),
+        (b'["id"]', "InvalidMessageError"),
+        (b'"id"', "InvalidMessageError"),
+        (b"42", "InvalidMessageError"),
+        (b"null", "InvalidMessageError"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_an_unparseable_or_non_object_body_is_dead_lettered_on_first_delivery(body: bytes, error_type: str) -> None:
+    """No redelivery can repair the bytes, so the record goes to the dead-letter queue unpaced."""
+    delivery = StrictDelivery(body)
+    wait = AsyncMock()
+    graph = _writing_driver()
+    with (
+        patch.object(service, "shutdown_requested", False),
+        patch.object(service, "graph", graph),
+        patch.object(service.outage_backoff, "wait", wait),
+    ):
+        result = await service.on_artist_message(delivery)  # type: ignore[arg-type]
+
+    assert result == DeliveryResult(Settlement.REJECT, "deterministic", error_type)
+    assert delivery.settlements == [("nack", False)]
+    wait.assert_not_awaited()
+    graph.session.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("code", "error_type"),
+    [
+        ("Neo.ClientError.Statement.TypeError", "CypherTypeError"),
+        ("Neo.ClientError.Statement.ArgumentError", "ClientError"),
+        ("Neo.ClientError.Schema.ConstraintValidationFailed", "ConstraintError"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_value_neo4j_rejects_is_dead_lettered_on_first_delivery(sample_artist_record: dict[str, Any], code: str, error_type: str) -> None:
+    delivery = StrictDelivery(dumps(sample_artist_record))
+    wait = AsyncMock()
+    with (
+        patch.object(service, "shutdown_requested", False),
+        patch.object(service, "graph", _writing_driver(server_error(code))),
+        patch.object(service.outage_backoff, "wait", wait),
+    ):
+        result = await service.on_artist_message(delivery)  # type: ignore[arg-type]
+
+    assert result == DeliveryResult(Settlement.REJECT, "deterministic", error_type)
+    assert delivery.settlements == [("nack", False)]
+    wait.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        # Neo4j TransientError: the server says a retry can succeed.
+        "Neo.TransientError.Transaction.DeadlockDetected",
+        "Neo.TransientError.General.MemoryPoolOutOfMemoryError",
+        # Client errors about the server or session, not the record: they clear without it changing.
+        "Neo.ClientError.Security.Unauthorized",
+        "Neo.ClientError.Security.Forbidden",
+        "Neo.ClientError.Security.TokenExpired",
+        "Neo.ClientError.Database.DatabaseNotFound",
+        "Neo.ClientError.Transaction.TransactionTimedOutClientConfiguration",
+        "Neo.ClientError.Cluster.NotALeader",
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_transient_or_operational_neo4j_error_keeps_the_paced_requeue(sample_artist_record: dict[str, Any], code: str) -> None:
+    error = server_error(code)
+    delivery = StrictDelivery(dumps(sample_artist_record))
+    wait = AsyncMock()
+    with (
+        patch.object(service, "shutdown_requested", False),
+        patch.object(service, "graph", _writing_driver(error)),
+        patch.object(service.outage_backoff, "wait", wait),
+    ):
+        result = await service.on_artist_message(delivery)  # type: ignore[arg-type]
+
+    assert result == DeliveryResult(Settlement.REQUEUE, "failed", type(error).__name__)
     assert delivery.settlements == [("nack", True)]
     wait.assert_awaited_once()
 
@@ -107,17 +199,20 @@ async def test_strict_delivery_paces_an_unknown_failure_before_requeue() -> None
     ],
 )
 @pytest.mark.asyncio
-async def test_a_delivery_that_keeps_failing_is_dead_lettered_at_the_requeue_budget(handouts: int, expected: tuple[str, bool]) -> None:
+async def test_a_delivery_that_keeps_failing_is_dead_lettered_at_the_requeue_budget(
+    handouts: int, expected: tuple[str, bool], sample_artist_record: dict[str, Any]
+) -> None:
     """The broker never spends x-delivery-limit on a nack, so this budget is what ends a poison record.
 
     The runtime grants it only to a requeue whose wait really took MIN_PACED_WAIT_S, so the wait
     here is a real one: this proves the service's own pacing earns the budget.
     """
-    delivery = StrictDelivery(b"not-json")
+    delivery = StrictDelivery(dumps(sample_artist_record))
     delivery.headers = {"x-acquired-count": handouts}
     backoff = OutageBackoff("test", initial_delay=MIN_PACED_WAIT_S + 0.05, max_delay=MIN_PACED_WAIT_S + 0.05)
     with (
         patch.object(service, "shutdown_requested", False),
+        patch.object(service, "graph", _writing_driver(RuntimeError("unexpected"))),
         patch.object(service, "outage_backoff", backoff),
     ):
         result = await service.on_artist_message(delivery)  # type: ignore[arg-type]

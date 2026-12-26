@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import argparse
 import asyncio
 import contextlib
 import contextvars
@@ -18,6 +19,7 @@ from aio_pika.abc import AbstractIncomingMessage  # noqa: TC002 - runtime annota
 from common import (
     AsyncResilientNeo4jDriver,
     AsyncResilientRabbitMQ,
+    CircuitState,
     DatabaseUnavailableError,
     DeliveryResult,
     FailureKind,
@@ -36,13 +38,14 @@ from common import (
 )
 from common.runtime_metrics import SECONDS_DURATION_BUCKETS
 from common.telemetry import get_meter, provider_generation
-from meteorjson import loads
-from neo4j.exceptions import ServiceUnavailable, SessionExpired
+from meteorjson import JSONDecodeError, loads
+from neo4j.exceptions import AuthError, ClientError, Forbidden, ServiceUnavailable, SessionExpired
 
-from brainzgraphinator import _projections
+from brainzgraphinator import __version__, _projections
 from brainzgraphinator._queue_lifecycle import declare_stream_queue
 from brainzgraphinator.catalog_contract import ENTITY_TYPES as MUSICBRAINZ_DATA_TYPES
-from brainzgraphinator.config import BrainzgraphinatorConfig
+from brainzgraphinator.config import BrainzgraphinatorConfig, ConfigError, settings_help
+from brainzgraphinator.match_keys import CONTRACT_VIOLATION, missing_match_keys
 from brainzgraphinator.queue_names import (
     queue_name as catalog_queue_name,
 )
@@ -67,6 +70,7 @@ release_media_block = _projections.release_media_block
 SERVICE_NAME = "musicbrainz-graph-enricher"
 EXIT_OK = 0
 EXIT_STARTUP_FAILED = 1
+EXIT_CONFIG_INVALID = 2
 # This value is part of the v1 catalog-event wire contract. Renaming it would
 # create a second set of durable queues and strand messages in the existing set.
 WIRE_CONSUMER_NAME = "brainzgraphinator"
@@ -91,6 +95,22 @@ last_message_time = {
     "releases": 0.0,
 }
 completed_files: set[str] = set()  # Track which files have completed processing
+# Records dead-lettered because they lack a key the enricher matches on (see match_keys). A
+# missing key would otherwise read as "no Discogs match", so a renamed producer field would look
+# like a dump that links nothing. `contract_violations` counts them since this process started.
+contract_violations = {"artists": 0, "labels": 0, "release-groups": 0, "releases": 0}
+# The streams whose withdrawal sweep is blocked by a violation: a mirror of the persisted
+# (:MusicBrainzEnricherState) nodes (see _projections), loaded at startup and kept in step with
+# every write, so health reads the persisted flag without a query and stays unhealthy across a
+# restart. Cleared only when a newer dump of the stream completes with no violation.
+contract_blocked_streams: set[str] = set()
+# (stream, dump version) pairs this process has already persisted since the stream's last
+# extraction_complete, so a rename costs one state write per dump rather than one per record.
+_violation_persisted: set[tuple[str, str | None]] = set()
+# Violations counted but not yet persisted (the write failed): flushed before the stream's next
+# extraction_complete is decided, so a record retried behind its own signal cannot be missed.
+_pending_violations: dict[str, set[str | None]] = {}
+_contract_state_lock: asyncio.Lock | None = None
 
 # Paces every requeue, because nothing else does: RabbitMQ 4.3.5 and 4.4.0 do not spend
 # x-delivery-limit on nack(requeue=True). A paced requeue earns common.run_delivery's budget
@@ -111,22 +131,34 @@ connection_consumer_tags: dict[str, str] = {}
 consumer_watch_started_at = 0.0
 consumer_cancel_tasks: dict[str, asyncio.Task[None]] = {}  # {"artists": asyncio.Task, ...}
 queues: dict[str, Any] = {}  # {"artists": queue_object, ...}
-CONSUMER_CANCEL_DELAY = int(os.environ.get("CONSUMER_CANCEL_DELAY", "300"))  # Default 5 minutes
+CONSUMER_CANCEL_DELAY = 300  # Default 5 minutes; main() applies CONSUMER_CANCEL_DELAY from the validated config
 CONSUMER_CANCEL_TIMEOUT = 5.0  # Bound confirmation and teardown within the shutdown grace period.
 consumer_recovery_requested = False
 
+# Startup readiness. get_health_data() answers `starting` until main() has verified Neo4j,
+# connected to RabbitMQ and registered every consumer; `startup_task` names the step underway.
+# Readiness is one-shot: a later empty consumer set (a completed run, a recovery) is judged by
+# the consumer alarms, not by these flags.
+startup_complete = False
+startup_task = "Initializing Neo4j connection"
+
+# How often the running service checks out the Neo4j driver so an outage, and the recovery
+# after it, reaches the driver's circuit breaker even while no message is being handled. The
+# driver itself probes at most once per health-check TTL (30 s), so this costs nothing extra.
+NEO4J_PROBE_INTERVAL = 15.0
+
 # Periodic queue checking settings
-QUEUE_CHECK_INTERVAL = int(os.environ.get("QUEUE_CHECK_INTERVAL", "3600"))  # Default 1 hour
+QUEUE_CHECK_INTERVAL = 3600  # Default 1 hour; main() applies the validated QUEUE_CHECK_INTERVAL
 
 # Interval for checking stuck state (consumers died unexpectedly)
-STUCK_CHECK_INTERVAL = int(os.environ.get("STUCK_CHECK_INTERVAL", "30"))  # Default 30 seconds
+STUCK_CHECK_INTERVAL = 30  # Default 30 seconds; main() applies the validated STUCK_CHECK_INTERVAL
 
 # Idle mode settings. STARTUP_IDLE_TIMEOUT doubles as the stuck-detector's startup grace
 # period (see _consumer_alarm_types): a data type with no registered consumer is only
 # reported once this many seconds have passed since the current connection's consumers
 # began registering, giving every consumer a chance to subscribe first.
-STARTUP_IDLE_TIMEOUT = int(os.environ.get("STARTUP_IDLE_TIMEOUT", "30"))
-IDLE_LOG_INTERVAL = int(os.environ.get("IDLE_LOG_INTERVAL", "300"))  # 5 min between idle status logs
+STARTUP_IDLE_TIMEOUT = 30  # main() applies the validated STARTUP_IDLE_TIMEOUT
+IDLE_LOG_INTERVAL = 300  # 5 min between idle status logs; main() applies the validated IDLE_LOG_INTERVAL
 
 # Idle mode state
 idle_mode = False
@@ -139,15 +171,13 @@ graph: AsyncResilientNeo4jDriver | None = None
 # further record has arrived within BATCH_LINGER seconds, so a lone message is delayed by at most
 # BATCH_LINGER. BATCH_MODE=false restores one transaction per message.
 BATCH_MODE = os.environ.get("NEO4J_BATCH_MODE", "true").lower() == "true"
-BATCH_SIZE = max(1, int(os.environ.get("NEO4J_BATCH_SIZE", "100")))
-BATCH_LINGER = float(os.environ.get("NEO4J_BATCH_LINGER", "0.05"))
+BATCH_SIZE = 100  # main() applies the validated NEO4J_BATCH_SIZE
+BATCH_LINGER = 0.05  # main() applies the validated NEO4J_BATCH_LINGER
 # Allow only one batch per data type to commit at a time. Off by default. Media writes take their
 # Medium/MediaFamily locks in one global order (_projections.lock_media_in_order), so parallel
 # flushes no longer deadlock even with many small batches (docs/media-family-contention.md); this
 # remains as an opt-in to serialize commits.
 SERIALIZE_FLUSHES = os.environ.get("NEO4J_SERIALIZE_FLUSHES", "false").lower() == "true"
-# Legacy knob, still readable for environment compatibility; BATCH_LINGER governs flush timing.
-BATCH_FLUSH_INTERVAL = float(os.environ.get("NEO4J_BATCH_FLUSH_INTERVAL", "5.0"))
 
 # Connection state tracking
 rabbitmq_manager: Any = None  # Will hold AsyncResilientRabbitMQ instance
@@ -172,17 +202,33 @@ _stats_thread_lock = threading.Lock()
 enrichment_stats = {
     "entities_enriched": 0,
     "entities_skipped_no_discogs_match": 0,
+    "entities_skipped_ambiguous_match": 0,
     "relationships_created": 0,
     "relationships_updated": 0,
     "relationships_skipped_missing_side": 0,
+    "relationships_skipped_self_reference": 0,
     "replays_skipped_unchanged": 0,
+    "records_skipped_older": 0,
+    "entities_withdrawn": 0,
+    "relationships_withdrawn": 0,
+    "contract_violations": 0,
 }
+
+# Deliveries of each stream that have started and not yet settled. extraction_complete waits for
+# the ones that started before it, so its withdrawal sweep never runs ahead of a record of the same
+# dump still in flight (see sweep_withdrawn).
+# Each is keyed by a sequence number taken when the delivery arrives, so "before" is arrival order.
+_in_flight: dict[str, dict[int, asyncio.Future[None]]] = {}
+_delivery_sequence = 0
+_delivery_number: contextvars.ContextVar[int | None] = contextvars.ContextVar("musicbrainz_delivery_number", default=None)
 
 # ── Telemetry ────────────────────────────────────────────────────────────
 #
 # Instruments follow the GrooveMap OpenTelemetry metrics conventions. `get_meter` and every
 # instrument created from it are safe no-ops when the 'otel' extra is absent or no collector
 # endpoint is configured (see common.telemetry) -- this service behaves identically either way.
+# The scope names the instrumenting Python package, so it keeps the package name; the service
+# itself is identified by the service.name resource attribute (SERVICE_NAME, set in main()).
 INSTRUMENTATION_SCOPE = "groovemap.brainzgraphinator"
 PIPELINE_SOURCE = "musicbrainz"
 PIPELINE_STORE = "neo4j"
@@ -456,8 +502,37 @@ class MusicBrainzDeliveryObserver:
 delivery_observer = MusicBrainzDeliveryObserver()
 
 
+class InvalidMessageError(ValueError):
+    """A delivery body that parsed as JSON but is not the object every catalog event is."""
+
+
+# ClientError categories that describe the server or the session rather than the record: an
+# expired credential, a missing database, a transaction timeout or a cluster role change fails
+# every record alike and clears without the record changing, so those stay on the paced requeue.
+_OPERATIONAL_CLIENT_ERROR_CATEGORIES = frozenset({"Security", "Database", "Transaction", "Cluster"})
+
+
+def is_deterministic_failure(error: BaseException) -> bool:
+    """Whether retrying ``error`` unchanged can never succeed, so the delivery is rejected at once.
+
+    A body that is not JSON, JSON that is not an object, and a Neo4j ``ClientError`` raised by the
+    record itself (a value Neo4j rejects, a constraint the record breaks) fail identically on every
+    redelivery. Neo4j's ``TransientError`` is not a ``ClientError``, and retryable or operational
+    client errors are excluded, so those keep the paced requeue with every unknown failure.
+    """
+    if isinstance(error, (JSONDecodeError, InvalidMessageError)):
+        return True
+    if isinstance(error, ClientError) and not isinstance(error, (AuthError, Forbidden)):
+        return not error.is_retryable() and error.category not in _OPERATIONAL_CLIENT_ERROR_CATEGORIES
+    return False
+
+
 def classify_delivery_failure(error: BaseException) -> FailureKind:
-    """Classify a failed delivery; database outages are transient."""
+    """Classify a failure the handler raised: database outages are transient, the rest deterministic.
+
+    The handler raises only outages and failures ``is_deterministic_failure`` accepts; it settles
+    every unknown failure itself with a paced requeue.
+    """
     if isinstance(error, (ServiceUnavailable, SessionExpired, DatabaseUnavailableError)):
         return FailureKind.TRANSIENT
     return FailureKind.DETERMINISTIC
@@ -534,13 +609,20 @@ def get_health_data() -> dict[str, Any]:
     if is_stuck:
         active_task = "STUCK - consumers died, awaiting recovery"
 
-    if graph is None:
-        if len(consumer_tags) == 0 and all(c == 0 for c in message_counts.values()):
-            status = "starting"
-            active_task = "Initializing Neo4j connection"
-        else:
-            status = "unhealthy"
-    elif is_stuck or consumer_recovery_requested:
+    violation_types = _contract_violation_types()
+    if violation_types and not is_stuck:
+        active_task = "CONTRACT VIOLATION - records missing match keys were dead-lettered; withdrawal sweep blocked"
+
+    neo4j_circuit = _neo4j_circuit_state()
+
+    if neo4j_circuit is CircuitState.OPEN:
+        # The driver has stopped trying Neo4j: nothing this service consumes can be written.
+        status = "unhealthy"
+        active_task = "Neo4j unavailable - circuit breaker open"
+    elif not startup_complete:
+        status = "starting"
+        active_task = startup_task
+    elif graph is None or is_stuck or consumer_recovery_requested or violation_types:
         status = "unhealthy"
     else:
         status = "healthy"
@@ -553,10 +635,128 @@ def get_health_data() -> dict[str, Any]:
         "last_message_time": last_message_time.copy(),
         "active_consumers": list(consumer_tags.keys()),
         "consumer_alarm_types": alarm_types,
+        "contract_violation_types": violation_types,
+        "contract_violations": _contract_violations_snapshot(),
+        "neo4j_circuit": None if neo4j_circuit is None else neo4j_circuit.value,
         "completed_files": list(completed_files),
         "enrichment_stats": _get_enrichment_stats_snapshot(),
         "timestamp": datetime.now(UTC).isoformat(),
     }
+
+
+def _neo4j_circuit_state() -> CircuitState | None:
+    """The Neo4j driver's circuit-breaker state, or None before the driver exists."""
+    if graph is None:
+        return None
+    return graph.circuit_breaker.state
+
+
+async def neo4j_health_probe() -> None:
+    """Keep the Neo4j circuit breaker in step with the database while the service runs.
+
+    Deliveries check the driver out as they arrive, but an idle service handles none, so without
+    this an outage after startup never reaches the breaker (health stays `healthy` with no
+    database) and a breaker opened by an outage never sees the recovery (health stays
+    `unhealthy` after the database is back). get_connection() answers from the driver's last
+    verdict for its health-check TTL, then probes; a failed probe reconnects through the breaker.
+    """
+    while not shutdown_requested:
+        try:
+            await asyncio.sleep(NEO4J_PROBE_INTERVAL)
+            if graph is not None:
+                await graph.get_connection()
+        except asyncio.CancelledError:
+            break
+        except Exception as e:
+            circuit = _neo4j_circuit_state()
+            logger.warning("⚠️ Neo4j health probe failed", error=str(e), circuit=None if circuit is None else circuit.value)
+
+
+def _contract_violations_snapshot() -> dict[str, int]:
+    """Thread-safe copy of the per-type contract-violation counts."""
+    with _stats_thread_lock:
+        return contract_violations.copy()
+
+
+def _contract_violation_types() -> list[str]:
+    """Data types whose withdrawal sweep is blocked by a persisted contract violation."""
+    with _stats_thread_lock:
+        return sorted(contract_blocked_streams)
+
+
+def _contract_lock() -> asyncio.Lock:
+    global _contract_state_lock
+    if _contract_state_lock is None:
+        _contract_state_lock = asyncio.Lock()
+    return _contract_state_lock
+
+
+async def _contract_state_write(step: Any) -> Any:
+    """Run one contract-state step in its own write transaction and return its value."""
+    if graph is None:
+        raise RuntimeError("Neo4j driver not initialized")
+    value: Any = None
+    async with graph.session(database="neo4j") as session:
+
+        async def tx_fn(tx: Any) -> bool:
+            nonlocal value
+            value = await step(tx)
+            return True
+
+        await session.execute_write(tx_fn)
+    return value
+
+
+async def persist_contract_violation(data_type: str, version: str | None) -> None:
+    """Persist that `data_type` dead-lettered a record of dump `version` (None when unknown).
+
+    Runs before the delivery is rejected: if the write fails, the delivery is retried, and the
+    violation stays pending in memory until the stream's next extraction_complete flushes it.
+    Serialized in-process, so concurrent violations do not race the node's MERGE.
+    """
+    async with _contract_lock():
+        if (data_type, version) in _violation_persisted:
+            return
+        _pending_violations.setdefault(data_type, set()).add(version)
+        with _stats_thread_lock:
+            contract_blocked_streams.add(data_type)
+        await _flush_pending_violations(data_type)
+
+
+async def _flush_pending_violations(data_type: str) -> None:
+    """Write this stream's pending violations; the caller holds the contract lock. Raises on failure."""
+    pending = _pending_violations.get(data_type, set())
+    for version in sorted(pending, key=lambda value: value or ""):
+        await _contract_state_write(lambda tx, version=version: _projections.flag_contract_violation(tx, data_type, version))
+        pending.discard(version)
+        _violation_persisted.add((data_type, version))
+
+
+def _forget_persisted_violations(data_type: str) -> None:
+    for key in [key for key in _violation_persisted if key[0] == data_type]:
+        _violation_persisted.discard(key)
+
+
+async def load_contract_state() -> list[str]:
+    """Read the persisted contract-violation state into the health mirror (startup)."""
+    streams = list(await _contract_state_write(_projections.blocked_streams) or [])
+    with _stats_thread_lock:
+        contract_blocked_streams.clear()
+        contract_blocked_streams.update(streams)
+    if streams:
+        logger.error("❌ Withdrawal sweeps are blocked by catalog-event contract violations", streams=streams)
+    return streams
+
+
+async def _count_contract_violation(data_type: str) -> None:
+    """Count one contract violation, per type and in enrichment_stats, under the stats locks."""
+    global _stats_lock
+    if _stats_lock is None:
+        _stats_lock = asyncio.Lock()
+    async with _stats_lock:
+        with _stats_thread_lock:
+            contract_violations[data_type] = contract_violations.get(data_type, 0) + 1
+            enrichment_stats["contract_violations"] += 1
 
 
 def _get_enrichment_stats_snapshot() -> dict[str, int]:
@@ -748,6 +948,10 @@ async def check_file_completion(data: dict[str, Any], data_type: str, message: A
             version=data.get("version"),
         )
 
+        # Withdraw what this dump no longer asserts before the stream is marked complete. A
+        # failure raises, and the delivery is requeued and swept again: the sweep is idempotent.
+        await sweep_withdrawn(data_type, data.get("version"))
+
         # extraction_complete is this type's terminal signal, so it must also
         # (re-)mark the type complete. completed_files is otherwise written only by
         # file_complete and ERASED by _recover_consumers for any type whose queue
@@ -764,6 +968,137 @@ async def check_file_completion(data: dict[str, Any], data_type: str, message: A
         return True
 
     return False
+
+
+async def _settle_earlier_deliveries(data_type: str) -> None:
+    """Wait until every delivery of this stream that started before the caller has settled."""
+    own = _delivery_number.get()
+    earlier = [future for number, future in _in_flight.get(data_type, {}).items() if own is None or number < own]
+    if earlier:
+        await asyncio.wait(earlier)
+
+
+async def _sweep_in_chunks(step: Any) -> tuple[int, int, int]:
+    """Run one withdrawal step in its own write transactions until a chunk comes back short."""
+    if graph is None:
+        raise RuntimeError("Neo4j driver not initialized")
+    totals = [0, 0, 0]
+    while True:
+        counts: tuple[int, ...] = ()
+        async with graph.session(database="neo4j") as session:
+
+            async def tx_fn(tx: Any) -> bool:
+                nonlocal counts
+                counts = await step(tx)
+                return True
+
+            await session.execute_write(tx_fn)
+        for position, value in enumerate(counts[1:]):
+            totals[position] += value
+        if counts[0] < _projections.WITHDRAWAL_CHUNK:
+            return totals[0], totals[1], totals[2]
+
+
+async def split_shared_memberships() -> int:
+    """Split every membership MusicBrainz and Discogs hold in one edge; return how many were split.
+
+    Run at startup, before any consumer: it converts the edges written before `source` was part of
+    the relationship MERGE pattern (see `_projections.split_shared_memberships`), and is a no-op
+    once they are converted.
+    """
+    split, _, _ = await _sweep_in_chunks(_projections.split_shared_memberships)
+    if split:
+        logger.info("🔀 Split memberships shared with Discogs into one edge per catalog", relationships_split=split)
+    return split
+
+
+async def sweep_withdrawn(data_type: str, version: Any) -> None:
+    """Withdraw the MusicBrainz data the completed dump `version` no longer asserts for this stream.
+
+    Nodes and artist relationships stamped by an older dump lose their MusicBrainz properties and
+    are deleted respectively (a shared MEMBER_OF only loses the MusicBrainz claim). Unstamped data
+    is included once the graph proves an earlier dump was stamped. A version that is not a dump
+    version orders nothing, so the sweep is skipped.
+
+    A stream whose dump dead-lettered a record for a missing match key is not swept either: that
+    record's node was never stamped by this dump, so the sweep would withdraw data the dump still
+    has, under a producer field rename every node of the stream. The decision reads the persisted
+    state (see `_projections.gate_withdrawal`), so a restart in between does not lift it. The sweep
+    stays blocked until a newer dump completes with no violation; that dump sweeps and clears it.
+    """
+    dump_version = _projections.dump_version_of(version)
+    if dump_version is None:
+        logger.warning("⚠️ Skipping the withdrawal sweep: extraction_complete has no dump version", data_type=data_type, version=version)
+        return
+    if graph is None:
+        raise RuntimeError("Neo4j driver not initialized")
+    await _settle_earlier_deliveries(data_type)
+    # After the earlier deliveries settled, so a violation of this dump still in flight is persisted.
+    # A violation whose write failed is flushed first; if it still fails, this signal is retried.
+    async with _contract_lock():
+        await _flush_pending_violations(data_type)
+        gate = await _contract_state_write(lambda tx: _projections.gate_withdrawal(tx, data_type, dump_version))
+        _forget_persisted_violations(data_type)  # the gate closed them; later ones are written again
+    if gate is _projections.SweepGate.SKIP_STALE:
+        logger.warning("⚠️ Skipping the withdrawal sweep: a newer extraction_complete was already handled", data_type=data_type, version=dump_version)
+        return
+    if gate in _projections.SKIPPED_GATES:
+        logger.error(
+            "❌ Skipping the withdrawal sweep: records of this stream were dead-lettered for missing match keys",
+            data_type=data_type,
+            version=dump_version,
+            reason=gate.value,
+        )
+        return
+
+    proven = False
+    async with graph.session(database="neo4j") as session:
+
+        async def prove(tx: Any) -> bool:
+            nonlocal proven
+            proven = await _projections.withdrawal_proven(tx, data_type, dump_version)
+            return True
+
+        await session.execute_read(prove)
+
+    # Unstamped data first, then older stamps: the older stamps are the proof, so a sweep that
+    # fails part-way and is redelivered still finds it. Relationships before nodes, for the same
+    # reason: the proof is read from the nodes.
+    passes = [True, False] if proven else [False]
+    deleted = unclaimed = 0
+    if data_type == "artists":
+        for edge_type in sorted(set(_projections.MB_RELATIONSHIP_MAP.values())):
+            for unstamped in passes:
+                gone, kept, _ = await _sweep_in_chunks(
+                    lambda tx, edge_type=edge_type, unstamped=unstamped: _projections.withdraw_stale_relationships(
+                        tx, edge_type, dump_version, unstamped=unstamped
+                    )
+                )
+                deleted, unclaimed = deleted + gone, unclaimed + kept
+    withdrawn = 0
+    for unstamped in passes:
+        count, _, _ = await _sweep_in_chunks(
+            lambda tx, unstamped=unstamped: _projections.withdraw_stale_nodes(tx, data_type, dump_version, unstamped=unstamped)
+        )
+        withdrawn += count
+
+    await _merge_global_stats({"entities_withdrawn": withdrawn, "relationships_withdrawn": deleted + unclaimed})
+    if gate is _projections.SweepGate.SWEEP_AND_CLEAR:
+        async with _contract_lock():
+            cleared = await _contract_state_write(lambda tx: _projections.lift_contract_block(tx, data_type))
+            if cleared:
+                with _stats_thread_lock:
+                    contract_blocked_streams.discard(data_type)
+        logger.info("✅ A clean dump lifted the stream's contract-violation block", data_type=data_type, version=dump_version, cleared=cleared)
+    logger.info(
+        "🧹 Withdrew MusicBrainz data the dump no longer has",
+        data_type=data_type,
+        version=dump_version,
+        nodes=withdrawn,
+        relationships_deleted=deleted,
+        relationships_unclaimed=unclaimed,
+        unstamped_included=proven,
+    )
 
 
 async def enrich_artist(tx: Any, record: dict[str, Any], stats: dict[str, int] | None = None) -> bool:
@@ -818,7 +1153,7 @@ class _PendingWrite:
 
     __slots__ = ("future", "record", "span")
 
-    def __init__(self, record: dict[str, Any], span: Any, future: asyncio.Future[bool]) -> None:
+    def __init__(self, record: dict[str, Any], span: Any, future: asyncio.Future[_projections.Match]) -> None:
         self.record = record
         self.span = span
         self.future = future
@@ -828,7 +1163,7 @@ class WriteBatcher:
     """Coalesce concurrent deliveries of one data type into UNWIND transactions.
 
     Each caller keeps its own delivery and settles it from its own result: ``submit`` resolves
-    to whether that record matched a Discogs node, or raises what a single-record write would
+    to whether that record enriched a Discogs node, or raises what a single-record write would
     have raised. A transient outage fails every member (each is then requeued by the delivery
     classifier). Any other batch failure is replayed record by record in separate transactions,
     so one poison record is rejected alone instead of taking its neighbours with it.
@@ -850,7 +1185,7 @@ class WriteBatcher:
             # A new event loop (tests, restart) cannot resume the old loop's timer or tasks.
             self.loop, self.pending, self.timer, self.flushes = loop, [], None, set()
             self.commit_lock = asyncio.Lock()
-        future: asyncio.Future[bool] = loop.create_future()
+        future: asyncio.Future[_projections.Match] = loop.create_future()
         self.pending.append(_PendingWrite(record, _delivery_span.get(), future))
         if len(self.pending) >= BATCH_SIZE:
             self._flush_now()
@@ -860,9 +1195,9 @@ class WriteBatcher:
             # Linger restarts on every arrival so a steady stream coalesces fully.
             self.timer.cancel()
             self.timer = loop.call_later(BATCH_LINGER, self._flush_now)
-        matched = await future
-        stats["entities_enriched" if matched else "entities_skipped_no_discogs_match"] += 1
-        return matched
+        match = await future
+        stats[match.value] = stats.get(match.value, 0) + 1
+        return match is _projections.Match.ENRICHED
 
     def _flush_now(self) -> None:
         if self.timer is not None:
@@ -902,9 +1237,9 @@ class WriteBatcher:
         else:
             flags, batch_stats = stats
             await _merge_global_stats(batch_stats, entity_keys=False)
-            for item, matched in zip(batch, flags, strict=True):
+            for item, match in zip(batch, flags, strict=True):
                 if not item.future.done():
-                    item.future.set_result(matched)
+                    item.future.set_result(match)
 
     def _commit_guard(self) -> Any:
         return self.commit_lock if SERIALIZE_FLUSHES else contextlib.nullcontext()
@@ -915,12 +1250,12 @@ class WriteBatcher:
             if not item.future.done():
                 item.future.set_exception(error)
 
-    async def _commit(self, batch: list[_PendingWrite]) -> tuple[list[bool], dict[str, int]]:
+    async def _commit(self, batch: list[_PendingWrite]) -> tuple[list[_projections.Match], dict[str, int]]:
         if graph is None:
             raise RuntimeError("Neo4j driver not initialized")
         batch_projection = _projections.BATCH_PROJECTIONS[self.data_type]
         records = [item.record for item in batch]
-        outcome: tuple[list[bool], dict[str, int]] = ([], {})
+        outcome: tuple[list[_projections.Match], dict[str, int]] = ([], {})
 
         # `flush neo4j {entity}` opens OUTSIDE graph.session(...) so the driver wrapper's own
         # `session neo4j` CLIENT span nests inside it rather than around it. The flush *metric*
@@ -962,10 +1297,18 @@ class WriteBatcher:
                 await session.execute_write(tx_fn)
             await _merge_global_stats(stats, entity_keys=False)
             if not item.future.done():
-                item.future.set_result(stats["entities_enriched"] > 0)
+                item.future.set_result(_replayed_match(stats))
         except Exception as error:
             if not item.future.done():
                 item.future.set_exception(error)
+
+
+def _replayed_match(stats: dict[str, int]) -> _projections.Match:
+    """The outcome of a record written alone, read from the counters its write incremented."""
+    for match in (_projections.Match.ENRICHED, _projections.Match.AMBIGUOUS):
+        if stats.get(match.value, 0) > 0:
+            return match
+    return _projections.Match.NO_DISCOGS_MATCH
 
 
 async def _merge_global_stats(local_stats: dict[str, int], *, entity_keys: bool = True) -> None:
@@ -1034,6 +1377,8 @@ def make_message_handler(data_type: str, enrich_fn: _projections.Projection) -> 
             try:
                 logger.debug("🔄 Received MusicBrainz message", data_type=data_type)
                 body: dict[str, Any] = loads(message.body)
+                if not isinstance(body, dict):
+                    raise InvalidMessageError(f"message body is a JSON {type(body).__name__}, not an object")
 
                 if await check_file_completion(body, data_type, message):
                     return DeliveryResult(Settlement.ACK, "control")
@@ -1056,6 +1401,22 @@ def make_message_handler(data_type: str, enrich_fn: _projections.Projection) -> 
                     logger.warning("⚠️ Nacking record with empty mbid/id", data_type=data_type)
                     return DeliveryResult(Settlement.REJECT, "failed", "ValidationError")
 
+                # A record without a key the enricher matches on would be acked as unmatched,
+                # so a producer that renamed the key would look like a dump linking nothing.
+                # Null is a real "no cross-reference"; absence is a contract violation.
+                missing = missing_match_keys(data_type, body)
+                if missing:
+                    await persist_contract_violation(data_type, _projections.record_dump_version(body))
+                    await _count_contract_violation(data_type)
+                    logger.error(
+                        "❌ Dead-lettering record missing catalog-event match keys",
+                        data_type=data_type,
+                        mbid=data_id,
+                        missing_keys=missing[:10],
+                        missing_count=len(missing),
+                    )
+                    return DeliveryResult(Settlement.REJECT, "failed", CONTRACT_VIOLATION)
+
                 if graph is None:
                     raise RuntimeError("Neo4j driver not initialized")
 
@@ -1068,6 +1429,7 @@ def make_message_handler(data_type: str, enrich_fn: _projections.Projection) -> 
                 local_stats: dict[str, int] = {
                     "entities_enriched": 0,
                     "entities_skipped_no_discogs_match": 0,
+                    "entities_skipped_ambiguous_match": 0,
                     "relationships_created": 0,
                     "relationships_updated": 0,
                     "relationships_skipped_missing_side": 0,
@@ -1084,9 +1446,10 @@ def make_message_handler(data_type: str, enrich_fn: _projections.Projection) -> 
                 # concurrent handlers from corrupting the shared dict
                 await _merge_global_stats(local_stats)
 
-                # entities_enriched vs. entities_skipped_no_discogs_match is exactly the
-                # per-message enrich_fn outcome (see enrich_artist/label/release/release_group):
-                # a record with no Discogs match is deliberately skipped, not an error.
+                # entities_enriched vs. entities_skipped_no_discogs_match / _ambiguous_match is
+                # exactly the per-message enrich_fn outcome (see enrich_artist/label/release/
+                # release_group): a record with no Discogs match, or one of several MusicBrainz
+                # entities its dump links to one Discogs id, is deliberately skipped, not an error.
                 outcome = "processed" if local_stats["entities_enriched"] > 0 else "skipped"
                 return DeliveryResult(Settlement.ACK, outcome)
             except (ServiceUnavailable, SessionExpired, DatabaseUnavailableError) as e:
@@ -1098,6 +1461,15 @@ def make_message_handler(data_type: str, enrich_fn: _projections.Projection) -> 
             except asyncio.CancelledError:
                 raise
             except Exception as e:
+                if is_deterministic_failure(e):
+                    # Redelivering an unchanged record cannot succeed: the classifier rejects it
+                    # straight to the dead-letter queue instead of spending the requeue budget.
+                    logger.error(
+                        f"❌ Rejecting {data_type} MusicBrainz message that cannot succeed on retry",
+                        error_type=type(e).__name__,
+                        error=str(e),
+                    )
+                    raise
                 logger.error(
                     f"❌ Failed to process {data_type} MusicBrainz message",
                     error=str(e),
@@ -1107,18 +1479,38 @@ def make_message_handler(data_type: str, enrich_fn: _projections.Projection) -> 
                 # Known database outages escape to the classifier and wait exactly once.
                 return DeliveryResult(Settlement.REQUEUE, "failed", type(e).__name__)
 
-        return await run_delivery(
-            message,
-            operation,
-            classifier=classify_delivery_failure,
-            observer=delivery_observer,
-            destination=destination,
-            entity=data_type,
-            headers=getattr(message, "headers", None),
-            wait_before_requeue=wait_before_requeue,
-        )
+        settled, token = _begin_delivery(data_type)
+        try:
+            return await run_delivery(
+                message,
+                operation,
+                classifier=classify_delivery_failure,
+                observer=delivery_observer,
+                destination=destination,
+                entity=data_type,
+                headers=getattr(message, "headers", None),
+                wait_before_requeue=wait_before_requeue,
+            )
+        finally:
+            _end_delivery(data_type, settled, token)
 
     return handler
+
+
+def _begin_delivery(data_type: str) -> tuple[int, contextvars.Token[int | None]]:
+    """Register a delivery as in flight, numbered in arrival order; synchronous, so order holds."""
+    global _delivery_sequence
+    _delivery_sequence += 1
+    number = _delivery_sequence
+    _in_flight.setdefault(data_type, {})[number] = asyncio.get_running_loop().create_future()
+    return number, _delivery_number.set(number)
+
+
+def _end_delivery(data_type: str, number: int, token: contextvars.Token[int | None]) -> None:
+    future = _in_flight.get(data_type, {}).pop(number, None)
+    if future is not None and not future.done():
+        future.set_result(None)
+    _delivery_number.reset(token)
 
 
 on_artist_message = make_message_handler("artists", enrich_artist)
@@ -1329,35 +1721,57 @@ async def _recover_consumers() -> None:
 async def main() -> int:
     """Run the service and return its process exit status.
 
-    0 is a clean (signal-driven) shutdown; 1 means startup gave up, which cli() turns
+    0 is a clean (signal-driven) shutdown; 2 means a missing required or invalid setting; 1 means startup gave up, which cli() turns
     into the process exit status so Docker's ``restart: on-failure`` restarts it.
     """
     global config, graph, queues, rabbitmq_manager, active_connection, active_channel, connection_check_task, consumer_watch_started_at
+    global startup_complete, startup_task
+    global CONSUMER_CANCEL_DELAY, QUEUE_CHECK_INTERVAL, STUCK_CHECK_INTERVAL, STARTUP_IDLE_TIMEOUT, IDLE_LOG_INTERVAL, BATCH_SIZE, BATCH_LINGER
+
+    startup_complete = False
+    startup_task = "Initializing Neo4j connection"
 
     # Set up signal handlers for graceful shutdown
     signal.signal(signal.SIGINT, signal_handler)
     signal.signal(signal.SIGTERM, signal_handler)
 
     setup_logging(SERVICE_NAME, log_file=Path(f"/logs/{SERVICE_NAME}.log"))
-    setup_telemetry("brainzgraphinator")
+    # The public identity, like the logs and health data; OTEL_SERVICE_NAME still overrides it.
+    # The version is passed explicitly because the runtime would otherwise look it up as a
+    # distribution named after the service, and the distribution is
+    # groovemap-musicbrainz-graph-enricher, so service.version would be dropped.
+    setup_telemetry(SERVICE_NAME, service_version=__version__)
     # Sampled from the consumer's own running loop, which is the loop every delivery is
     # handled on. Returns None with telemetry off, and shutdown_telemetry() cancels it.
     start_event_loop_monitor()
     logger.info("🚀 Starting GrooveMap musicbrainz-graph-enricher service")
 
-    # Add startup delay for dependent services
-    startup_delay = int(os.environ.get("STARTUP_DELAY", "5"))
-    if startup_delay > 0:
-        logger.info(f"⏳ Waiting {startup_delay} seconds for dependent services to start...")
-        await asyncio.sleep(startup_delay)
-
-    # Initialize configuration
+    # Initialize configuration: every numeric setting is validated here, once, with logging up.
     try:
         config = BrainzgraphinatorConfig.from_env()
+    except ConfigError as e:
+        for problem in e.problems:
+            logger.error(f"❌ Invalid setting: {problem}")
+        shutdown_telemetry()
+        return EXIT_CONFIG_INVALID
     except ValueError as e:
         logger.error("❌ Configuration error", error=str(e))
         shutdown_telemetry()
         return EXIT_STARTUP_FAILED
+
+    CONSUMER_CANCEL_DELAY = config.consumer_cancel_delay
+    QUEUE_CHECK_INTERVAL = config.queue_check_interval
+    STUCK_CHECK_INTERVAL = config.stuck_check_interval
+    STARTUP_IDLE_TIMEOUT = config.startup_idle_timeout
+    IDLE_LOG_INTERVAL = config.idle_log_interval
+    BATCH_SIZE = config.batch_size
+    BATCH_LINGER = config.batch_linger
+
+    # Add startup delay for dependent services
+    startup_delay = config.startup_delay
+    if startup_delay > 0:
+        logger.info(f"⏳ Waiting {startup_delay} seconds for dependent services to start...")
+        await asyncio.sleep(startup_delay)
 
     # Start health server
     health_server = HealthServer(config.health_port, get_health_data)
@@ -1383,7 +1797,24 @@ async def main() -> int:
         shutdown_telemetry()
         return EXIT_STARTUP_FAILED
 
+    # Before any consumer starts, so no write of this process sees a shared membership.
+    try:
+        await split_shared_memberships()
+    except Exception as e:
+        logger.error("❌ Failed to split memberships shared with Discogs", error=str(e))
+        shutdown_telemetry()
+        return EXIT_STARTUP_FAILED
+
+    # Health reports a persisted contract violation from the first answer after a restart.
+    try:
+        await load_contract_state()
+    except Exception as e:
+        logger.error("❌ Failed to read the contract-violation state", error=str(e))
+        shutdown_telemetry()
+        return EXIT_STARTUP_FAILED
+
     print(STARTUP_BANNER)
+    startup_task = "Connecting to RabbitMQ"
 
     # Initialize resilient RabbitMQ connection manager
     rabbitmq_manager = AsyncResilientRabbitMQ(
@@ -1439,6 +1870,7 @@ async def main() -> int:
             queues[data_type] = await declare_stream_queue(channel, WIRE_CONSUMER_NAME, data_type)
 
         # Start consuming from each queue
+        startup_task = "Registering consumers"
         connection_consumer_tags.clear()
         consumer_watch_started_at = time.time()
         for data_type in MUSICBRAINZ_DATA_TYPES:
@@ -1447,6 +1879,7 @@ async def main() -> int:
             _register_consumer(data_type, consumer_tag, recovered=False)
             logger.info(f"✅ Started consuming {data_type} MusicBrainz messages")
 
+        startup_complete = True
         logger.info(
             "🚀 musicbrainz-graph-enricher is ready and consuming MusicBrainz messages",
             data_types=MUSICBRAINZ_DATA_TYPES,
@@ -1455,6 +1888,7 @@ async def main() -> int:
         # Start background tasks
         progress_task = asyncio.create_task(progress_reporter())
         connection_check_task = asyncio.create_task(periodic_queue_checker())
+        neo4j_probe_task = asyncio.create_task(neo4j_health_probe())
 
         try:
             while not shutdown_requested:
@@ -1469,10 +1903,13 @@ async def main() -> int:
             await cancel_all_consumers()
 
             progress_task.cancel()
+            neo4j_probe_task.cancel()
             if connection_check_task:
                 connection_check_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await progress_task
+            with contextlib.suppress(asyncio.CancelledError):
+                await neo4j_probe_task
             if connection_check_task:
                 with contextlib.suppress(asyncio.CancelledError):
                     await connection_check_task
@@ -1493,8 +1930,24 @@ async def main() -> int:
     return EXIT_OK
 
 
-def cli() -> None:
-    """Run the async service from a console-script entry point."""
+def build_parser() -> argparse.ArgumentParser:
+    """Return the command-line parser; its epilog lists every setting, generated from the config definitions."""
+    parser = argparse.ArgumentParser(
+        prog="musicbrainz-graph-enricher",
+        description="GrooveMap MusicBrainz graph enricher. It takes no other arguments: it is configured through the environment.",
+        epilog=settings_help(),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
+    return parser
+
+
+def cli(argv: list[str] | None = None) -> None:
+    """Run the async service from a console-script entry point.
+
+    ``--help`` and ``--version`` exit 0 and an unknown argument exits 2 with usage, all before any setup, delay or connection.
+    """
+    build_parser().parse_args(argv)
     sys.exit(run(main()))
 
 

@@ -59,6 +59,21 @@ def instant_outage_backoff(monkeypatch: pytest.MonkeyPatch):
     yield
 
 
+@pytest.fixture(autouse=True)
+def service_not_started(monkeypatch: pytest.MonkeyPatch):
+    """Start every test from a service that has not finished startup.
+
+    main() flips ``startup_complete`` on the module, so without this a test that runs main()
+    to its ready state would leave every later health assertion looking at a started service.
+    Tests of a running service patch ``startup_complete`` to True themselves.
+    """
+    import brainzgraphinator.brainzgraphinator as service
+
+    monkeypatch.setattr(service, "startup_complete", False)
+    monkeypatch.setattr(service, "startup_task", "Initializing Neo4j connection")
+    yield
+
+
 @pytest.fixture
 def mock_neo4j_driver():
     """Create an interface-faithful resilient Neo4j driver."""
@@ -89,10 +104,14 @@ def sample_artist_record():
         "relations": [
             {
                 "type": "member of band",
+                "target_type": "artist",
+                "direction": "forward",
                 "target_discogs_artist_id": 67890,
             },
             {
                 "type": "collaboration",
+                "target_type": "artist",
+                "direction": "forward",
                 "target_discogs_artist_id": 11111,
             },
         ],
@@ -146,4 +165,17 @@ def isolated_consumer_recovery(monkeypatch: pytest.MonkeyPatch):
     import brainzgraphinator.brainzgraphinator as service
 
     monkeypatch.setattr(service, "consumer_recovery_requested", False)
+    yield
+
+
+@pytest.fixture(autouse=True)
+def isolated_contract_violations(monkeypatch: pytest.MonkeyPatch):
+    """Start every test with no contract violations, persisted or in memory (a fresh process)."""
+    import brainzgraphinator.brainzgraphinator as service
+
+    monkeypatch.setattr(service, "contract_violations", dict.fromkeys(service.MUSICBRAINZ_DATA_TYPES, 0))
+    monkeypatch.setattr(service, "contract_blocked_streams", set())
+    monkeypatch.setattr(service, "_violation_persisted", set())
+    monkeypatch.setattr(service, "_pending_violations", {})
+    monkeypatch.setattr(service, "_contract_state_lock", None)
     yield

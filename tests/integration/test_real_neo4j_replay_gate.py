@@ -73,7 +73,7 @@ def messages(**overrides: Any) -> list[tuple[Any, Delivery]]:
         "id": "mb-a1",
         "discogs_artist_id": "a1",
         "type": "Group",
-        "relations": [{"type": "member of band", "target_discogs_artist_id": "a2"}],
+        "relations": [{"type": "member of band", "target_type": "artist", "target_discogs_artist_id": "a2", "direction": "forward"}],
     }
     release = {
         "id": "mb-r1",
@@ -88,7 +88,7 @@ def messages(**overrides: Any) -> list[tuple[Any, Delivery]]:
         (service.on_label_message, Delivery({"id": "mb-l1", "discogs_label_id": "l1", "label_code": 7})),
         (service.on_release_group_message, Delivery({"id": "mb-m1", "discogs_master_id": "m1"})),
         (service.on_release_message, Delivery(release)),
-        (service.on_artist_message, Delivery({"id": "mb-x", "discogs_artist_id": "unmatched"})),
+        (service.on_artist_message, Delivery({"id": "mb-x", "discogs_artist_id": "unmatched", "relations": []})),
     ]
 
 
@@ -130,7 +130,10 @@ async def test_a_changed_payload_is_written_with_its_relationships_and_media(neo
     await asyncio.sleep(0.01)
 
     changed = messages(
-        artist={"type": "Person", "relations": [{"type": "teacher", "target_discogs_artist_id": "a2"}]},
+        artist={
+            "type": "Person",
+            "relations": [{"type": "teacher", "target_type": "artist", "target_discogs_artist_id": "a2", "direction": "forward"}],
+        },
         release={"media": {"items": [{"medium": "dvd", "family": "optical", "qty": 2}]}},
     )
     await deliver(neo4j_driver, batched, changed)
@@ -181,9 +184,9 @@ async def test_duplicate_records_in_one_batch_leave_the_last_one(neo4j_driver: A
     # Seed the node with the digest of whichever record will NOT be applied last, so one of the
     # two rows is an "unchanged replay" and the other is not: the order-sensitive case.
     seeded, delivered = ([newer], [older, newer]) if stored_is_last else ([older], [newer, older])
-    assert await batch(neo4j_driver, _projections.enrich_artists_batch, seeded) == [True]
+    assert await batch(neo4j_driver, _projections.enrich_artists_batch, seeded) == [_projections.Match.ENRICHED]
 
-    assert await batch(neo4j_driver, _projections.enrich_artists_batch, delivered) == [True, True]
+    assert await batch(neo4j_driver, _projections.enrich_artists_batch, delivered) == [_projections.Match.ENRICHED] * 2
 
     final = delivered[-1]
     assert await run(neo4j_driver, "MATCH (a:Artist {id: 'a1'}) RETURN a.mb_type AS t, a.mb_hash AS h") == [
@@ -196,7 +199,7 @@ async def test_duplicate_releases_in_one_batch_keep_only_the_last_media(neo4j_dr
     def release(medium: str) -> dict[str, Any]:
         return {"id": "mb-r1", "discogs_release_id": "r1", "media": {"items": [{"medium": medium, "family": "optical", "qty": 1}]}}
 
-    assert await batch(neo4j_driver, _projections.enrich_releases_batch, [release("cd"), release("dvd")]) == [True, True]
+    assert await batch(neo4j_driver, _projections.enrich_releases_batch, [release("cd"), release("dvd")]) == [_projections.Match.ENRICHED] * 2
 
     rows = await run(neo4j_driver, "MATCH (:Release {id: 'r1'})-[:ISSUED_ON {source: 'musicbrainz'}]->(m) RETURN m.id AS id")
     assert rows == [{"id": "dvd"}]
@@ -205,7 +208,11 @@ async def test_duplicate_releases_in_one_batch_keep_only_the_last_media(neo4j_dr
 @pytest.mark.asyncio
 @pytest.mark.parametrize("batched", [True, False], ids=["batched", "per-message"])
 async def test_relation_to_a_missing_target_is_retried_until_it_resolves(neo4j_driver: AsyncDriver, batched: bool) -> None:
-    artist = {"id": "mb-a1", "discogs_artist_id": "a1", "relations": [{"type": "teacher", "target_discogs_artist_id": "late"}]}
+    artist = {
+        "id": "mb-a1",
+        "discogs_artist_id": "a1",
+        "relations": [{"type": "teacher", "target_type": "artist", "target_discogs_artist_id": "late", "direction": "forward"}],
+    }
 
     def work() -> list[tuple[Any, Delivery]]:
         return [(service.on_artist_message, Delivery(dict(artist)))]
@@ -226,6 +233,48 @@ async def test_relation_to_a_missing_target_is_retried_until_it_resolves(neo4j_d
         created, updated = (service.enrichment_stats[key] for key in ("relationships_created", "relationships_updated"))
         assert (created, updated) == (before["relationships_created"], before["relationships_updated"]) or (created, updated) == (0, 0)
         assert service.enrichment_stats["replays_skipped_unchanged"] >= 1
+
+
+@pytest.mark.asyncio
+async def test_an_unresolved_target_does_not_keep_the_relations_gate_open(neo4j_driver: AsyncDriver) -> None:
+    resolved = {"type": "teacher", "target_type": "artist", "target_discogs_artist_id": "a2", "direction": "forward"}
+    unresolved = {"type": "teacher", "target_type": "artist", "target_discogs_artist_id": None, "direction": "forward"}
+
+    def work(*relations: dict[str, Any]) -> list[tuple[Any, Delivery]]:
+        return [(service.on_artist_message, Delivery({"id": "mb-a1", "discogs_artist_id": "a1", "relations": list(relations)}))]
+
+    async def stored() -> Any:
+        rows = await run(neo4j_driver, "MATCH (a:Artist {id: 'a1'}) RETURN a.mb_relations_hash AS h")
+        return rows[0]["h"]
+
+    async def edges() -> int:
+        return (await run(neo4j_driver, "MATCH (:Artist {id: 'a1'})-[e:TAUGHT]->() RETURN count(e) AS n"))[0]["n"]
+
+    # One resolved and one null target: the first delivery writes and stores the digest, replays write nothing.
+    await deliver(neo4j_driver, True, work(resolved, unresolved))
+    first = await stored()
+    assert first is not None
+    assert await edges() == 1
+    before = service.enrichment_stats["replays_skipped_unchanged"]
+    for _ in range(2):
+        await deliver(neo4j_driver, True, work(resolved, unresolved))
+    assert await stored() == first
+    assert service.enrichment_stats["replays_skipped_unchanged"] >= before + 2
+
+    # The null target later resolves: the payload and its digest change, so the new edge is written.
+    await run(neo4j_driver, "CREATE (:Artist {id: 'a3'})")
+    resolved_later = {**unresolved, "target_discogs_artist_id": "a3"}
+    await deliver(neo4j_driver, True, work(resolved, resolved_later))
+    assert await edges() == 2
+    assert await stored() not in (None, first)
+
+
+@pytest.mark.asyncio
+async def test_all_unresolved_targets_close_the_gate_with_nothing_to_write(neo4j_driver: AsyncDriver) -> None:
+    unresolved = {"type": "teacher", "target_type": "artist", "target_discogs_artist_id": None, "direction": "forward"}
+    await deliver(neo4j_driver, True, [(service.on_artist_message, Delivery({"id": "mb-a1", "discogs_artist_id": "a1", "relations": [unresolved]}))])
+    assert (await run(neo4j_driver, "MATCH (a:Artist {id: 'a1'}) RETURN a.mb_relations_hash AS h"))[0]["h"] is not None
+    assert await run(neo4j_driver, "MATCH (:Artist {id: 'a1'})-[e]->() RETURN count(e) AS n") == [{"n": 0}]
 
 
 @pytest.mark.asyncio

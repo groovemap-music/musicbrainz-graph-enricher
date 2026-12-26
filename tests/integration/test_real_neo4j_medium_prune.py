@@ -48,7 +48,7 @@ async def reconcile(driver: AsyncDriver, record: dict[str, Any], path: str = "si
         async def work(tx: Any) -> None:
             if path == "batch":
                 stats = dict.fromkeys(("entities_enriched", "entities_skipped_no_discogs_match"), 0)
-                assert await _projections.enrich_releases_batch(tx, [record], stats) == [True]
+                assert await _projections.enrich_releases_batch(tx, [record], stats) == [_projections.Match.ENRICHED]
             else:
                 await _projections.reconcile_release_media(tx, "r1", record)
 

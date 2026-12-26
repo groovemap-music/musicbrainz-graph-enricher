@@ -3,6 +3,14 @@
 All notable changes to this repository will be recorded here by Commitizen from
 Conventional Commits.
 
+## Unreleased
+
+### Release notes
+
+A record that lacks a key the enricher matches on (`discogs_artist_id`, `discogs_label_id`, `discogs_master_id`, `discogs_release_id`, an artist's `relations`, or a relation's `type`, `target_type`, `direction` or, for an artist target, `target_discogs_artist_id`) is now dead-lettered on its first delivery instead of being acked as unmatched. A null value is still an ordinary unmatched record. Such a record counts as `failed` with `error.type=ContractViolation`, and is counted in the health payload's `contract_violations`, so an upstream field rename no longer looks like a dump that matched nothing. The violation is persisted on a `(:MusicBrainzEnricherState {stream})` node in Neo4j, one per stream, which the service also writes at every `extraction_complete`: while it is blocked the service reports `unhealthy` (also after a restart) and an `extraction_complete` whose dump dead-lettered a record skips the withdrawal sweep, which would otherwise withdraw the data of every record it dead-lettered. The block lifts when a newer dump of the stream completes with no violation; docs/graph-enrichment.md#match-keys gives the Cypher to lift it by hand. The current musicbrainz-ingestion producer writes every one of these keys, so no record it sends is affected. No configuration change; the new node label needs no schema change.
+
+Releases no longer attach the Python wheel or sdist. Neither could be installed on its own: both require `groovemap-runtime`, which is not on any package index. The release ships the image, as before, and its attested evidence is now `provenance.json` (commit, `Dockerfile` and `uv.lock` digests, `groovemap-runtime` revision) with the checksums, SBOM and notices. `just install-check` now installs exactly what the image installs and fails on any version that differs from `uv.lock`. No runtime, schema or configuration change.
+
 ## v0.6.1 (2026-12-07)
 
 ### Release notes

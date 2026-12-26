@@ -9,7 +9,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from common import Settlement
 from meteorjson import dumps
-from neo4j.exceptions import ServiceUnavailable
+from neo4j.exceptions import Neo4jError, ServiceUnavailable
 
 import brainzgraphinator.brainzgraphinator as service
 from brainzgraphinator import _projections
@@ -132,6 +132,47 @@ async def test_poison_record_is_replayed_alone() -> None:
     assert deliveries[1].settlements == [("nack", True)]
 
 
+async def test_a_record_neo4j_rejects_is_dead_lettered_once_and_its_neighbours_still_write() -> None:
+    """Neo4j's rejection of one row fails the UNWIND; the replay writes the rest and rejects only it.
+
+    The poison record is dead-lettered on this first delivery, so no later batch replays for it.
+    """
+    calls: list[list[dict[str, Any]]] = []
+    written: list[str] = []
+
+    def rejected() -> Neo4jError:
+        return Neo4jError._hydrate_neo4j(code="Neo.ClientError.Statement.TypeError", message="Property values can only be of primitive types")
+
+    async def run(_query: str, **parameters: Any) -> Rows:
+        if "rows" in parameters:
+            calls.append(parameters["rows"])
+            raise rejected()
+        calls.append([parameters])
+        if parameters["discogs_id"] == "2":
+            raise rejected()
+        written.append(parameters["discogs_id"])
+        return Rows([{"matched_id": parameters["discogs_id"]}])
+
+    tx = AsyncMock()
+    tx.run.side_effect = run
+    deliveries = [Delivery({"id": f"mb{i}", "discogs_label_id": str(i)}) for i in (1, 2, 3)]
+    wait = AsyncMock()
+
+    with patch.object(service, "graph", graph_with(tx)), patch.object(service.outage_backoff, "wait", wait):
+        results = await asyncio.gather(*(service.on_label_message(d) for d in deliveries))
+
+    assert [(r.settlement, r.outcome) for r in results] == [
+        (Settlement.ACK, "processed"),
+        (Settlement.REJECT, "deterministic"),
+        (Settlement.ACK, "processed"),
+    ]
+    assert results[1].error_type == "CypherTypeError"
+    assert [len(rows) for rows in calls] == [3, 1, 1, 1]
+    assert written == ["1", "3"]
+    assert [d.settlements for d in deliveries] == [[("ack", None)], [("nack", False)], [("ack", None)]]
+    wait.assert_not_awaited()
+
+
 async def test_releases_batch_projects_media_once_for_the_batch() -> None:
     tx = AsyncMock()
     tx.run.side_effect = [Rows([{"idx": 0, "changed": True}, {"idx": 1, "changed": True}]), Rows([]), Rows([]), Rows([]), Rows([])]
@@ -145,7 +186,7 @@ async def test_releases_batch_projects_media_once_for_the_batch() -> None:
 
     flags = await _projections.enrich_releases_batch(tx, records, stats)
 
-    assert flags == [True, True, False]
+    assert flags == [_projections.Match.ENRICHED, _projections.Match.ENRICHED, _projections.Match.NO_DISCOGS_MATCH]
     # Entity SET, then the family and medium locks in global order, then summary and edges.
     assert tx.run.await_count == 5
     assert [call.args[0] for call in tx.run.await_args_list[1:3]] == [_projections.LOCK_MEDIA_FAMILIES_CYPHER, _projections.LOCK_MEDIA_MEDIUMS_CYPHER]
@@ -170,9 +211,9 @@ async def test_relationship_batch_groups_by_type_and_counts_outcomes() -> None:
 
     complete = await _projections.create_relationship_edges_batch(tx, relations, stats)
 
-    assert complete == {"1": False}  # one relation had no target, so the artist is not fully projected
+    assert complete == {"1": True}  # all three writable relations matched; the null target cannot be written
     assert tx.run.await_count == 1
-    assert tx.run.await_args.kwargs["rows"][2] == {"owner": "1", "source_id": "4", "target_id": "1"}
+    assert tx.run.await_args.kwargs["rows"][2] == {"owner": "1", "source_id": "4", "target_id": "1", "dump_version": None}
     assert stats["relationships_created"] == 2
     assert stats["relationships_updated"] == 1
     assert stats["relationships_skipped_missing_side"] == 1
@@ -235,8 +276,8 @@ async def test_unchanged_replay_writes_no_relationships_or_media() -> None:
     stats = dict.fromkeys(service.enrichment_stats, 0)
     release = {"id": "r", "discogs_release_id": 3, "media": {"items": [{"medium": "cd", "family": "optical", "qty": 1}]}}
 
-    assert await _projections.enrich_artists_batch(tx, [artist], stats) == [True]
-    assert await _projections.enrich_releases_batch(tx, [release], stats) == [True]
+    assert await _projections.enrich_artists_batch(tx, [artist], stats) == [_projections.Match.ENRICHED]
+    assert await _projections.enrich_releases_batch(tx, [release], stats) == [_projections.Match.ENRICHED]
 
     assert tx.run.await_count == 2  # the gated SETs only: no relationship or media statements
     assert stats["replays_skipped_unchanged"] == 2
@@ -269,3 +310,29 @@ async def test_both_write_paths_compute_the_same_digest_for_every_entity() -> No
         single_hash = single_tx.run.await_args_list[0].kwargs["mb_hash"]
         batch_hash = batch_tx.run.await_args_list[0].kwargs["rows"][0]["mb_hash"]
         assert single_hash == batch_hash, single.__name__
+
+
+async def test_a_relation_without_a_target_does_not_keep_its_artist_incomplete() -> None:
+    tx = AsyncMock()
+    tx.run.return_value = Rows([{"owner": "1", "matched": 1}], created=1)
+    stats = dict.fromkeys(service.enrichment_stats, 0)
+    relations = [
+        ("1", {"type": "member of band", "target_discogs_artist_id": "2", "direction": "forward"}),
+        ("1", {"type": "member of band", "target_discogs_artist_id": None}),
+        ("3", {"type": "member of band", "target_discogs_artist_id": None}),
+    ]
+
+    complete = await _projections.create_relationship_edges_batch(tx, relations, stats)
+
+    assert complete == {"1": True}  # nothing writable is left for either artist
+    assert stats["relationships_skipped_missing_side"] == 2  # the unresolved targets are still counted
+    assert tx.run.await_count == 1  # artist 3 has nothing to write
+
+
+async def test_a_resolved_target_missing_from_the_graph_still_leaves_the_artist_incomplete() -> None:
+    tx = AsyncMock()
+    tx.run.return_value = Rows([])
+    stats = dict.fromkeys(service.enrichment_stats, 0)
+    relations = [("1", {"type": "member of band", "target_discogs_artist_id": "2", "direction": "forward"})]
+
+    assert await _projections.create_relationship_edges_batch(tx, relations, stats) == {"1": False}

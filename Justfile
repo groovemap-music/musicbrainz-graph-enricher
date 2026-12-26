@@ -7,7 +7,7 @@ setup:
     just hygiene --fetch
     uv sync --dev --frozen
 
-source-check: format-check lint contract-check
+source-check: format-check lint contract-check tree-check
 
 format-check:
     uv run ruff format --check .
@@ -17,6 +17,9 @@ lint:
 
 contract-check:
     uv run python scripts/check-contracts.py
+
+tree-check:
+    uv run python scripts/check-service-tree.py
 
 secret-scan:
     gitleaks git --redact --no-banner
@@ -75,7 +78,9 @@ coverage: test
 build:
     uv build --out-dir dist --clear
 
-install-check: build
+# Installs the image's exact inputs (hashed lock export + staged first-party wheels) into a throwaway
+# venv and fails if it differs from uv.lock by one version.
+install-check:
     bash scripts/install-check.sh
 
 license-check:
@@ -110,3 +115,8 @@ bump:
 
 release-dry-run: check
     bash scripts/release-dry-run.sh
+
+# Seeds two Artist nodes and publishes one fixture event against throwaway local containers.
+# Pulls no images; see scripts/demo.sh for the image overrides.
+demo:
+    bash scripts/demo.sh

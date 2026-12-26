@@ -478,7 +478,7 @@ class TestTracingEnvironment:
         monkeypatch.setenv("OTEL_EXPORTER_OTLP_ENDPOINT", ENDPOINT)
         monkeypatch.setenv("OTEL_TRACES_EXPORTER", "none")
 
-        meter_provider = setup_telemetry("brainzgraphinator")
+        meter_provider = setup_telemetry(bgmod.SERVICE_NAME)
         bgmod.reset_telemetry_instruments()
         try:
             assert isinstance(meter_provider, SdkMeterProvider)
@@ -501,7 +501,7 @@ class TestTracingEnvironment:
         sample_artist_record: dict[str, Any],
     ) -> None:
         """The wave-1 regression, extended to tracing: an unconfigured service pays nothing."""
-        setup_telemetry("brainzgraphinator")
+        setup_telemetry(bgmod.SERVICE_NAME)
         try:
             assert isinstance(telemetry.tracer_provider(), NoOpTracerProvider)
             _writing_session(mock_neo4j_driver, _matched_tx())
@@ -532,3 +532,60 @@ class TestTracingEnvironment:
             await bgmod.main()
 
         assert calls == ["setup", "monitor"]
+
+
+# ── Service identity on the exported resource ────────────────────────────────
+
+
+class TestServiceIdentity:
+    """main() names the service by its public identity on every exported signal."""
+
+    @staticmethod
+    async def _resource_main_installs(monkeypatch: pytest.MonkeyPatch) -> Any:
+        """Run main() up to configuration with real telemetry and return the installed resource."""
+        installed: list[Any] = []
+
+        def setup_and_capture(*args: Any, **kwargs: Any) -> Any:
+            meter_provider = setup_telemetry(*args, **kwargs)
+            installed.append(telemetry.tracer_provider())
+            return meter_provider
+
+        monkeypatch.setenv("OTEL_EXPORTER_OTLP_ENDPOINT", ENDPOINT)
+        monkeypatch.setenv("OTEL_METRICS_EXPORTER", "none")
+        monkeypatch.setattr(f"{SPAN_EXPORTER_IMPORT_PATH}.OTLPSpanExporter", lambda **_kwargs: _ListExporter([]))
+        monkeypatch.setenv("STARTUP_DELAY", "0")
+        monkeypatch.setattr(bgmod.signal, "signal", MagicMock())
+        monkeypatch.setattr(bgmod, "setup_logging", MagicMock())
+        monkeypatch.setattr(bgmod, "setup_telemetry", setup_and_capture)
+        monkeypatch.setattr(bgmod, "start_event_loop_monitor", MagicMock())
+        # Stop main() at the first thing that needs a backing service; it shuts telemetry down.
+        monkeypatch.setattr(bgmod.BrainzgraphinatorConfig, "from_env", MagicMock(side_effect=ValueError("no config")))
+
+        try:
+            await bgmod.main()
+        finally:
+            shutdown_telemetry()
+
+        (provider,) = installed
+        assert isinstance(provider, SdkTracerProvider)
+        return provider.resource
+
+    @pytest.mark.asyncio
+    async def test_service_name_defaults_to_the_public_identity(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """service.name matches the logs and health data, and service.version is the package's."""
+        resource = await self._resource_main_installs(monkeypatch)
+
+        assert resource.attributes["service.name"] == "musicbrainz-graph-enricher"
+        assert resource.attributes["service.name"] == bgmod.SERVICE_NAME
+        assert resource.attributes["service.version"] == bgmod.__version__
+
+    @pytest.mark.asyncio
+    async def test_otel_service_name_overrides_the_default(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """A deployment's OTEL_SERVICE_NAME wins over the code default, as the spec requires."""
+        monkeypatch.setenv("OTEL_SERVICE_NAME", "enricher-override")
+        monkeypatch.setenv("OTEL_RESOURCE_ATTRIBUTES", "service.namespace=groovemap")
+
+        resource = await self._resource_main_installs(monkeypatch)
+
+        assert resource.attributes["service.name"] == "enricher-override"
+        assert resource.attributes["service.namespace"] == "groovemap"

@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
-"""Check that a built image's Python environment is exactly the set uv.lock pins.
+"""Check that a built image's, or a local venv's, Python environment is exactly the set uv.lock pins.
 
 The expected set is the frozen, non-dev export of uv.lock, plus the two distributions the
 export leaves out because they are built from source: this project and groovemap-runtime.
 The check fails when a locked distribution is missing or at a different version, or when
-the image holds a distribution the lock does not name.
+the environment holds a distribution the lock does not name.
+
+`just image-deps-check` inspects the built image; `scripts/install-check.sh` passes `--python` to
+hold its throwaway venv, installed the same way the Dockerfile installs the image, to the same set.
 """
 
 import argparse
@@ -90,18 +93,29 @@ def expected_distributions() -> dict[str, str]:
     return parse_export(export) | locked_versions((ROOT / "uv.lock").read_text(), SOURCE_BUILT)
 
 
+def listing_command(image: str | None, python: str | None) -> tuple[str, ...]:
+    """Return the command that prints the target environment's installed distributions as JSON."""
+    if python is not None:
+        return (python, "-I", "-c", LIST_INSTALLED)
+    if image is None:
+        raise ValueError("an image or --python is required")
+    return ("docker", "run", "--rm", "--network", "none", "--entrypoint", "/app/.venv/bin/python", image, "-c", LIST_INSTALLED)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("image", help="image to inspect")
-    image = parser.parse_args().image
+    target = parser.add_mutually_exclusive_group(required=True)
+    target.add_argument("image", nargs="?", help="image to inspect")
+    target.add_argument("--python", help="interpreter of a local environment to inspect instead of an image")
+    args = parser.parse_args()
     locked = expected_distributions()
-    listing = run("docker", "run", "--rm", "--network", "none", "--entrypoint", "/app/.venv/bin/python", image, "-c", LIST_INSTALLED)
+    listing = run(*listing_command(args.image, args.python))
     errors = compare(locked, [(name, version) for name, version in json.loads(listing)])
     for error in errors:
         print(f"FAIL {error}", file=sys.stderr)
     if errors:
         return 1
-    print(f"OK {image} holds exactly the {len(locked)} distributions uv.lock pins")
+    print(f"OK {args.image or args.python} holds exactly the {len(locked)} distributions uv.lock pins")
     return 0
 
 

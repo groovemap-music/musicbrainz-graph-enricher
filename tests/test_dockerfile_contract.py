@@ -99,3 +99,29 @@ def test_image_recipe_holds_the_built_image_to_the_lock() -> None:
     recipe = justfile.split("\nimage: prepare-runtime-wheel\n", 1)[1].split("\n\n", 1)[0]
 
     assert "just image-deps-check" in recipe
+
+
+def test_install_check_installs_exactly_what_the_image_installs() -> None:
+    """install-check runs the Dockerfile's install commands, against the same staged inputs."""
+    image = [command.strip().removeprefix("RUN ") for line in _instructions() if line.startswith("RUN ") for command in line.split("&&")]
+    image = [command for command in image if command.startswith(("uv pip install", "uv pip check"))]
+    staged = {
+        "/app/.venv/bin/python": '"${venv_python}"',
+        "/wheels/requirements.txt": ".build/requirements.txt",
+        "/wheels/*.whl": '"${first_party[@]}"',
+    }
+    for image_path, local in staged.items():
+        image = [command.replace(image_path, local) for command in image]
+    script = (ROOT / "scripts" / "install-check.sh").read_text()
+    local = [line.strip() for line in script.splitlines() if line.strip().startswith(("uv pip install", "uv pip check"))]
+
+    assert local == image
+    assert "first_party=(.build/runtime/*.whl .build/project/*.whl)" in script
+    assert "dist/" not in script
+
+
+def test_install_check_fails_on_any_drift_from_the_lock() -> None:
+    script = (ROOT / "scripts" / "install-check.sh").read_text()
+
+    assert script.rstrip().endswith('uv run python scripts/check-image-deps.py --python "${venv_python}"')
+    assert "set -euo pipefail" in script

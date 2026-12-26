@@ -37,6 +37,7 @@ from brainzgraphinator.brainzgraphinator import (
     schedule_consumer_cancellation,
     signal_handler,
 )
+from tests.config_doubles import config_double
 from tests.neo4j_doubles import neo4j_driver, neo4j_result, neo4j_session, neo4j_transaction
 
 
@@ -66,6 +67,7 @@ class TestHealthData:
     @patch("brainzgraphinator.brainzgraphinator.last_message_time", {"artists": 0.0, "labels": 0.0, "release-groups": 0.0, "releases": 0.0})
     @patch("brainzgraphinator.brainzgraphinator.completed_files", set())
     @patch("brainzgraphinator.brainzgraphinator.consumer_watch_started_at", 0.0)
+    @patch("brainzgraphinator.brainzgraphinator.startup_complete", True)
     def test_health_data_healthy(self) -> None:
         """Health status is 'healthy' when graph is initialized."""
         data = get_health_data()
@@ -431,7 +433,7 @@ class TestRelationshipEdges:
             await create_relationship_edges(mock_tx, 12345, relations)
             mock_tx.run.assert_called_once()
             cypher = mock_tx.run.call_args[0][0]
-            assert "MERGE (a)-[r:MEMBER_OF]->(b)" in cypher
+            assert "MERGE (a)-[r:MEMBER_OF {source: 'musicbrainz'}]->(b)" in cypher
             assert bgmod.enrichment_stats["relationships_created"] == 1
 
     @pytest.mark.asyncio
@@ -466,12 +468,12 @@ class TestRelationshipEdges:
 
     @pytest.mark.asyncio
     async def test_edge_has_source_musicbrainz(self, mock_tx: AsyncMock) -> None:
-        """Edge SET includes source: 'musicbrainz'."""
+        """The MERGE pattern carries source: 'musicbrainz', so it never matches another catalog's edge."""
         relations = [{"type": "founder", "target_discogs_artist_id": 67890}]
         with patch.dict(bgmod.enrichment_stats, CLEAN_STATS):
             await create_relationship_edges(mock_tx, 12345, relations)
             cypher = mock_tx.run.call_args[0][0]
-            assert "r.source = 'musicbrainz'" in cypher
+            assert "MERGE (a)-[r:FOUNDED {source: 'musicbrainz'}]->(b)" in cypher
 
     @pytest.mark.asyncio
     async def test_create_edge_missing_target_key(self, mock_tx: AsyncMock) -> None:
@@ -641,14 +643,14 @@ class TestMessageHandling:
     @pytest.mark.asyncio
     @patch("brainzgraphinator.brainzgraphinator.shutdown_requested", False)
     async def test_on_data_message_unparseable_body(self) -> None:
-        """Unparseable message body results in nack with requeue."""
+        """An unparseable message body can never succeed, so it is dead-lettered at once."""
         mock_message = AsyncMock(spec=AbstractIncomingMessage)
         mock_message.body = b"not valid json{{"
 
         with patch("brainzgraphinator.brainzgraphinator.graph", neo4j_driver()):
             await on_artist_message(mock_message)
 
-        mock_message.nack.assert_called_once_with(requeue=True)
+        mock_message.nack.assert_called_once_with(requeue=False)
 
     @pytest.mark.asyncio
     @patch("brainzgraphinator.brainzgraphinator.shutdown_requested", False)
@@ -1150,6 +1152,7 @@ class TestCheckConsumersUnexpectedlyDead:
         """Health data shows stuck when consumers have died unexpectedly."""
         with (
             patch("brainzgraphinator.brainzgraphinator.graph", neo4j_driver()),
+            patch("brainzgraphinator.brainzgraphinator.startup_complete", True),
             patch("brainzgraphinator.brainzgraphinator.consumer_tags", {}),
             patch("brainzgraphinator.brainzgraphinator.completed_files", {"artists"}),
             patch("brainzgraphinator.brainzgraphinator.message_counts", {"artists": 10, "labels": 0, "release-groups": 0, "releases": 0}),
@@ -1165,6 +1168,7 @@ class TestCheckConsumersUnexpectedlyDead:
         """Health data shows healthy when every incomplete data type has a registered consumer."""
         with (
             patch("brainzgraphinator.brainzgraphinator.graph", neo4j_driver()),
+            patch("brainzgraphinator.brainzgraphinator.startup_complete", True),
             patch(
                 "brainzgraphinator.brainzgraphinator.consumer_tags",
                 {"artists": "tag-artists", "labels": "tag-labels", "release-groups": "tag-release-groups", "releases": "tag-releases"},
@@ -1182,6 +1186,7 @@ class TestCheckConsumersUnexpectedlyDead:
         """Health data not stuck when no messages have been processed yet."""
         with (
             patch("brainzgraphinator.brainzgraphinator.graph", neo4j_driver()),
+            patch("brainzgraphinator.brainzgraphinator.startup_complete", True),
             patch("brainzgraphinator.brainzgraphinator.consumer_tags", {}),
             patch("brainzgraphinator.brainzgraphinator.completed_files", set()),
             patch("brainzgraphinator.brainzgraphinator.message_counts", {"artists": 0, "labels": 0, "release-groups": 0, "releases": 0}),
@@ -1642,7 +1647,7 @@ class TestMessageHandlerEdgeCases:
     async def test_graph_none_raises_runtime_error(self) -> None:
         """Message when graph is None raises RuntimeError, nacks with requeue."""
         mock_message = AsyncMock(spec=AbstractIncomingMessage)
-        mock_message.body = dumps({"id": "abc", "mbid": "abc", "discogs_artist_id": 12345})
+        mock_message.body = dumps({"id": "abc", "mbid": "abc", "discogs_artist_id": 12345, "relations": []})
 
         with patch("brainzgraphinator.brainzgraphinator.graph", None):
             await on_artist_message(mock_message)
@@ -1759,7 +1764,7 @@ class TestMainNeo4jFailure:
         """Test main() returns after logging error when Neo4j session raises."""
         mock_health_server.return_value = MagicMock()
 
-        mock_config = MagicMock()
+        mock_config = config_double()
         mock_config.neo4j_host = "bolt://localhost:7687"
         mock_config.neo4j_username = "neo4j"
         mock_config.neo4j_password = "password"
@@ -1781,6 +1786,35 @@ class TestMainNeo4jFailure:
 
         error_calls = str(mock_logger.error.call_args_list)
         assert "Neo4j" in error_calls or "Failed" in error_calls
+
+    @pytest.mark.asyncio
+    @patch("brainzgraphinator.brainzgraphinator.signal.signal")
+    @patch("brainzgraphinator.brainzgraphinator.setup_logging")
+    @patch("brainzgraphinator.brainzgraphinator.HealthServer")
+    @patch("brainzgraphinator.brainzgraphinator.BrainzgraphinatorConfig.from_env")
+    @patch("brainzgraphinator.brainzgraphinator.AsyncResilientNeo4jDriver")
+    async def test_main_gives_up_when_the_contract_state_cannot_be_read(
+        self,
+        mock_neo4j_class: MagicMock,
+        mock_from_env: MagicMock,
+        mock_health_server: MagicMock,
+        _mock_setup_logging: MagicMock,
+        _mock_signal: MagicMock,
+    ) -> None:
+        """Without the persisted violation state a later sweep could strip a blocked stream."""
+        mock_health_server.return_value = MagicMock()
+        mock_from_env.return_value = config_double()
+        mock_neo4j_class.return_value = neo4j_driver()
+
+        with (
+            patch.dict("os.environ", {"STARTUP_DELAY": "0"}),
+            patch("brainzgraphinator.brainzgraphinator.split_shared_memberships", AsyncMock(return_value=0)),
+            patch("brainzgraphinator.brainzgraphinator.load_contract_state", AsyncMock(side_effect=RuntimeError("boom"))),
+            patch("brainzgraphinator.brainzgraphinator.logger") as mock_logger,
+        ):
+            assert await main() == bgmod.EXIT_STARTUP_FAILED
+
+        assert "contract-violation state" in str(mock_logger.error.call_args_list)
 
 
 class TestMainAmqpRetryExhausted:
@@ -1805,14 +1839,14 @@ class TestMainAmqpRetryExhausted:
         """Test main() returns after exhausting all RabbitMQ connect retries."""
         mock_health_server.return_value = MagicMock()
 
-        mock_config = MagicMock()
+        mock_config = config_double()
         mock_config.neo4j_host = "bolt://localhost:7687"
         mock_config.neo4j_username = "neo4j"
         mock_config.neo4j_password = "password"
         mock_config.amqp_connection = "amqp://guest:guest@localhost/"
         mock_from_env.return_value = mock_config
 
-        mock_neo4j_instance = neo4j_driver(session=neo4j_session(health_record={"test": 1}))
+        mock_neo4j_instance = neo4j_driver(session=neo4j_session(health_record={"test": 1}, transaction=neo4j_transaction()))
         mock_neo4j_class.return_value = mock_neo4j_instance
 
         # RabbitMQ constructor succeeds, but connect() always raises
@@ -1858,7 +1892,7 @@ class TestMainSuccessfulStartupAndShutdown:
         """Test successful main execution with startup and graceful shutdown."""
         mock_health_server.return_value = MagicMock()
 
-        mock_config = MagicMock()
+        mock_config = config_double()
         mock_config.neo4j_host = "bolt://localhost:7687"
         mock_config.neo4j_username = "neo4j"
         mock_config.neo4j_password = "password"
@@ -1866,7 +1900,7 @@ class TestMainSuccessfulStartupAndShutdown:
         mock_from_env.return_value = mock_config
 
         # Setup Neo4j
-        mock_neo4j_instance = neo4j_driver(session=neo4j_session(health_record={"test": 1}))
+        mock_neo4j_instance = neo4j_driver(session=neo4j_session(health_record={"test": 1}, transaction=neo4j_transaction()))
         mock_neo4j_class.return_value = mock_neo4j_instance
 
         # Setup RabbitMQ
@@ -1929,7 +1963,7 @@ class TestMainStartupDelay:
     @patch("brainzgraphinator.brainzgraphinator.signal.signal")
     @patch("brainzgraphinator.brainzgraphinator.setup_logging")
     @patch("brainzgraphinator.brainzgraphinator.HealthServer")
-    @patch("brainzgraphinator.brainzgraphinator.BrainzgraphinatorConfig.from_env", side_effect=ValueError("stop early"))
+    @patch("brainzgraphinator.brainzgraphinator.BrainzgraphinatorConfig.from_env", return_value=config_double(startup_delay=3))
     async def test_main_startup_delay(
         self,
         _mock_from_env: MagicMock,
@@ -1937,15 +1971,20 @@ class TestMainStartupDelay:
         _mock_setup_logging: MagicMock,
         _mock_signal: MagicMock,
     ) -> None:
-        """Test that startup delay is applied before config load."""
+        """STARTUP_DELAY from the validated config is waited out before startup continues."""
         mock_health_server.return_value = MagicMock()
+        session = MagicMock()
+        session.__aenter__ = AsyncMock(side_effect=OSError("stop early"))
+        session.__aexit__ = AsyncMock(return_value=None)
+        driver = MagicMock()
+        driver.session.return_value = session
         sleep_calls: list[float] = []
 
         async def track_sleep(duration: float) -> None:
             sleep_calls.append(duration)
 
         with (
-            patch.dict("os.environ", {"STARTUP_DELAY": "3"}),
+            patch("brainzgraphinator.brainzgraphinator.AsyncResilientNeo4jDriver", return_value=driver),
             patch("brainzgraphinator.brainzgraphinator.asyncio.sleep", side_effect=track_sleep),
             patch("brainzgraphinator.brainzgraphinator.logger"),
         ):
@@ -1976,14 +2015,14 @@ class TestMainAmqpConnectionNone:
         """Test main() returns when shutdown requested during connection attempts."""
         mock_health_server.return_value = MagicMock()
 
-        mock_config = MagicMock()
+        mock_config = config_double()
         mock_config.neo4j_host = "bolt://localhost:7687"
         mock_config.neo4j_username = "neo4j"
         mock_config.neo4j_password = "password"
         mock_config.amqp_connection = "amqp://guest:guest@localhost/"
         mock_from_env.return_value = mock_config
 
-        mock_neo4j_instance = neo4j_driver(session=neo4j_session(health_record={"test": 1}))
+        mock_neo4j_instance = neo4j_driver(session=neo4j_session(health_record={"test": 1}, transaction=neo4j_transaction()))
         mock_neo4j_class.return_value = mock_neo4j_instance
 
         # Make connect() set shutdown_requested so the while loop exits without connecting
@@ -2169,6 +2208,7 @@ class TestHealthDataAdditional:
         current = time.time()
         with (
             patch("brainzgraphinator.brainzgraphinator.graph", neo4j_driver()),
+            patch("brainzgraphinator.brainzgraphinator.startup_complete", True),
             patch(
                 "brainzgraphinator.brainzgraphinator.consumer_tags",
                 {"artists": "tag-artists", "labels": "tag-labels", "release-groups": "tag-release-groups", "releases": "tag-releases"},
@@ -2187,6 +2227,7 @@ class TestHealthDataAdditional:
         """Health data shows idle when consumers active but no recent messages."""
         with (
             patch("brainzgraphinator.brainzgraphinator.graph", neo4j_driver()),
+            patch("brainzgraphinator.brainzgraphinator.startup_complete", True),
             patch(
                 "brainzgraphinator.brainzgraphinator.consumer_tags",
                 {"artists": "tag-artists", "labels": "tag-labels", "release-groups": "tag-release-groups", "releases": "tag-releases"},
@@ -2203,6 +2244,7 @@ class TestHealthDataAdditional:
         """Health data shows unhealthy when graph is None but messages were processed."""
         with (
             patch("brainzgraphinator.brainzgraphinator.graph", None),
+            patch("brainzgraphinator.brainzgraphinator.startup_complete", True),
             patch(
                 "brainzgraphinator.brainzgraphinator.consumer_tags",
                 {"artists": "tag-artists", "labels": "tag-labels", "release-groups": "tag-release-groups", "releases": "tag-releases"},

@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
-from common import AsyncResilientNeo4jDriver
+from common import AsyncResilientNeo4jDriver, CircuitBreaker, CircuitState
 from neo4j import AsyncManagedTransaction, AsyncResult, AsyncSession, ResultSummary, SummaryCounters
 
 
@@ -70,8 +70,17 @@ def neo4j_session(*, transaction: AsyncMock | None = None, health_record: Any = 
     return session
 
 
-def neo4j_driver(*, session: AsyncMock | None = None) -> MagicMock:
-    """Return the service's resilient driver with a synchronous session factory."""
-    driver = MagicMock(spec_set=AsyncResilientNeo4jDriver)
+def neo4j_driver(*, session: AsyncMock | None = None, circuit_state: CircuitState = CircuitState.CLOSED) -> MagicMock:
+    """Return the service's resilient driver with a synchronous session factory.
+
+    ``circuit_breaker`` (and the breaker's ``state``) are set per instance by the real classes,
+    so the specs here use ``spec`` rather than ``spec_set``: reading an attribute the class does
+    not define still raises, and the per-instance attributes are assigned explicitly. The breaker
+    is a double, not a real CircuitBreaker, so it never joins the runtime's breaker-state gauge.
+    """
+    breaker = MagicMock(spec=CircuitBreaker)
+    breaker.state = circuit_state
+    driver = MagicMock(spec=AsyncResilientNeo4jDriver)
+    driver.circuit_breaker = breaker
     driver.session.return_value = session or neo4j_session()
     return driver

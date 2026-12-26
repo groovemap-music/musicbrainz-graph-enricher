@@ -9,6 +9,7 @@ import pytest
 from aio_pika import Queue
 
 import brainzgraphinator.brainzgraphinator as service
+from tests.config_doubles import config_double
 from tests.neo4j_doubles import neo4j_driver, neo4j_session, neo4j_transaction
 
 
@@ -146,7 +147,7 @@ async def test_next_extraction_record_is_enriched_settled_and_rearms_completion(
     with patch.object(service, "CONSUMER_CANCEL_DELAY", 60):
         await service.schedule_consumer_cancellation("artists", queue)
         timer = service.consumer_cancel_tasks["artists"]
-        message = AsyncMock(body=b'{"id":"synthetic-next-run"}', routing_key="artists")
+        message = AsyncMock(body=b'{"id":"synthetic-next-run","discogs_artist_id":null,"relations":[]}', routing_key="artists")
         await handler(message)
         await asyncio.gather(timer, return_exceptions=True)
     enrich.assert_awaited_once()
@@ -210,9 +211,7 @@ async def test_main_sigterm_path_finishes_even_without_cancel_replies() -> None:
     connection.channel.return_value = channel
     manager = AsyncMock()
     manager.connect.return_value = connection
-    graph = MagicMock()
-    graph.session.return_value = AsyncMock()
-    graph.close = AsyncMock()
+    graph = neo4j_driver(session=neo4j_session(transaction=neo4j_transaction()))
     health = MagicMock()
     with (
         patch.dict("os.environ", {"STARTUP_DELAY": "0"}),
@@ -222,7 +221,7 @@ async def test_main_sigterm_path_finishes_even_without_cancel_replies() -> None:
         patch.object(service, "start_event_loop_monitor"),
         patch.object(service, "shutdown_telemetry"),
         patch.object(service, "HealthServer", return_value=health),
-        patch.object(service.BrainzgraphinatorConfig, "from_env", return_value=MagicMock()),
+        patch.object(service.BrainzgraphinatorConfig, "from_env", return_value=config_double()),
         patch.object(service, "AsyncResilientNeo4jDriver", return_value=graph),
         patch.object(service, "AsyncResilientRabbitMQ", return_value=manager),
         patch.object(service, "CONSUMER_CANCEL_TIMEOUT", 0.01),
