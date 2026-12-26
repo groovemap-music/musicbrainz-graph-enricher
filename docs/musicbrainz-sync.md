@@ -57,8 +57,8 @@ unacknowledged deliveries, for a theoretical maximum of 800 across all four cons
 Processing is concurrent, and concurrent deliveries of one entity type are aggregated into a
 shared `UNWIND` transaction:
 
-- **Flush.** A batch is written when `NEO4J_BATCH_SIZE` records (default `100`; values below `1`
-  count as `1`) are waiting, or when `NEO4J_BATCH_LINGER` seconds (default `0.05`) pass without
+- **Flush.** A batch is written when `NEO4J_BATCH_SIZE` records (default `100`; the service exits
+  at startup on a value below `1`) are waiting, or when `NEO4J_BATCH_LINGER` seconds (default `0.05`) pass without
   another record of that type arriving. The wait restarts on each arrival, so a steady stream fills
   whole batches and a lone delivery waits at most `NEO4J_BATCH_LINGER`. Each entity type batches
   separately, and several of its batches can commit at once unless `NEO4J_SERIALIZE_FLUSHES=true`
