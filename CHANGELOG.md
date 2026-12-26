@@ -3,7 +3,7 @@
 All notable changes to this repository will be recorded here by Commitizen from
 Conventional Commits.
 
-## Unreleased
+## v0.7.0 (2026-12-25)
 
 ### Release notes
 
@@ -26,6 +26,25 @@ These changes need action from existing deployments and readers. Each item says 
 - Undecodable deliveries (malformed JSON, a JSON body that is not an object, and deterministic client errors) are dead-lettered on first delivery, not after 500 paced requeues.
 - The JSON codec moves from `orjson` to `meteorjson`, and `groovemap-runtime` is pinned to `a81314453ac6d72870d415567d0fac330e5a9278`. Both are security-driven. The persistence producer contract is unchanged.
 - `just install-check` installs exactly what the image installs and fails on any version that differs from `uv.lock`.
+
+### Fix
+
+- **security**: reject a bare carriage return in workflow files read by the automation pin check
+- **telemetry**: report the public service name and version on the OTEL resource
+- **cli**: validate all configuration before the startup delay; add --help and --version
+- **config**: validate every numeric setting at startup and exit 2 cleanly
+- **projections**: close the relations gate once every writable relation is written
+- **release**: stop attaching distributions that cannot install on their own
+- **withdrawal**: persist contract violations and block the sweep until a clean dump
+- **enrichment**: dead-letter catalog events missing their match keys
+- **delivery**: dead-letter records no retry can repair on first delivery
+- **health**: report starting until ready and unhealthy while Neo4j's breaker is open
+- **projection**: keep Discogs memberships out of the MusicBrainz MERGE
+- **projection**: link neither MusicBrainz entity when one dump gives a Discogs id two
+- **tests**: import the patched JSON codec in the withdrawal tests
+- **security**: pin patched runtime with verified consumer compatibility
+- **security**: install patched JSON codec from locked hashes
+- **projection**: withdraw what a MusicBrainz dump no longer asserts
 
 ## v0.6.1 (2026-12-07)
 
