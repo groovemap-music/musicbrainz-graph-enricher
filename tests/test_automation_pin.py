@@ -1,5 +1,7 @@
 """The automation pin is verified to be the release its comment names, offline, on recorded output."""
 
+from __future__ import annotations
+
 import importlib.util
 import re
 import sys
@@ -156,6 +158,19 @@ def test_a_yaml_suffix_workflow_is_scanned_too(tmp_path: Path) -> None:
     assert pin.scan_workflows(tmp_path) == [(OTHER, "v0.1.0"), (SHA, "v0.1.0")]
     (tmp_path / "c.YAML").write_text(_workflow(f"    uses: '{PIN}'"))
     with pytest.raises(pin.PinError):
+        pin.scan_workflows(tmp_path)
+
+
+def test_a_bare_carriage_return_in_a_workflow_file_is_rejected(tmp_path: Path) -> None:
+    # Written as bytes: a bare CR must reach the checker unchanged, not be turned into LF on read.
+    (tmp_path / "a.yml").write_bytes(f"on: push\njobs:\n  a:\n    steps:\n      - run: echo hi\r      uses: {PIN}\n".encode())
+    with pytest.raises(pin.PinError, match="carriage return"):
+        pin.scan_workflows(tmp_path)
+
+
+def test_a_workflow_file_that_is_not_utf8_still_fails(tmp_path: Path) -> None:
+    (tmp_path / "a.yml").write_bytes(b"\xff\xfe" + _workflow(f"    uses: {PIN}").encode("utf-8"))
+    with pytest.raises(UnicodeDecodeError):
         pin.scan_workflows(tmp_path)
 
 
