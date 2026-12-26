@@ -107,7 +107,8 @@ def scan_workflows(directory: Path = WORKFLOWS) -> list[tuple[str, str]]:
     for path in sorted(directory.iterdir()):
         if path.suffix.lower() not in {".yml", ".yaml"} or not path.is_file():
             continue
-        pins.update(scan_workflow(path.read_text(encoding="utf-8"), path.name))
+        # Decode the raw bytes: read_text() would turn a bare CR into LF before scan_workflow sees it.
+        pins.update(scan_workflow(path.read_bytes().decode("utf-8"), path.name))
     return sorted(pins)
 
 
