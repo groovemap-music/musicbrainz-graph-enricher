@@ -105,13 +105,13 @@ cannot show a renamed match key.
 
 **`dump_version` and the pinned producer contract.** The pinned producer commit (`source.json`'s
 `producer_commit`) predates `dump_version`: its event schema does not name it. The producer stamps
-it on every data message from v0.6.1 (commit `0fcace8`), and v0.6.1's schema declares it but does
+it on every data message from v0.4.0 (commit `0fcace8`), and v0.6.1's schema declares it but does
 not require it, because messages published before it existed have none. The pin, the vendored
 schema and the generated binding stay as they are; this service requires the field on its own
 side, as a match key. The full fixtures carry it as `parse_mb_*_line` stamps it at v0.6.1, with a
 dump-shaped example value (`source.json` records this beside the fixture digests), so
 `just contract-check` fails if a re-promoted fixture drops it. Records queued by a producer older
-than v0.6.1 carry none and are dead-lettered.
+than v0.4.0 (v0.3.0 and earlier) carry none and are dead-lettered.
 
 ## Node properties
 

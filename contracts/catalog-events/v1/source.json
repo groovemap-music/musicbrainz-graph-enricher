@@ -3,14 +3,14 @@
   "contract_sha256": "53073d4b4aac07655abe18688a4eb9c4902481f50dbd02b5b61c083c4b83be2f",
   "event_schema_source": "contracts/catalog-events/v1/schemas/event.schema.json at producer_commit, vendored byte-for-byte",
   "match_keys": {
-    "contract_sha256": "f7a4e0f4793d75a026fdf545c0c2c64f4f79bacaabd3029f442d52c47d79d81e",
+    "contract_sha256": "9b74f9ce5a5154b10540f9004d5bcbf04f025a065673026ed1c6d69191e802e7",
     "fixtures_sha256": {
       "artists": "7a3ec10f769be096145c3c5c7cd05cdddf9c8ab1f27084cc0f935334c35817ea",
       "labels": "0a66404e2c246e9b03d1c49e53f22ddcc8b430d6f26bd2b7a622325a89a83832",
       "release-groups": "f6680e091da98649a1d65f4b917b31340bb1532c6b4cd60e3e4ed88e49e491b4",
       "releases": "22b3945091d787600726e88832144f2f2b186b439b10b75d4a16c2fdd4958804"
     },
-    "fixtures_source": "src/musicbrainz/jsonl_parser.rs parse_mb_artist_line, parse_mb_label_line, parse_mb_release_line, parse_mb_release_group_line, extract_entity_rels and enrich_relations at producer_commit; the release media block is the promoted contract's fixture payload; dump_version as parse_mb_*_line stamps it from musicbrainz-ingestion v0.6.1 (5e2fcc0400ecd24bd76399037f5d940abb2fba76), which is newer than producer_commit, at a dump-shaped example value"
+    "fixtures_source": "src/musicbrainz/jsonl_parser.rs parse_mb_artist_line, parse_mb_label_line, parse_mb_release_line, parse_mb_release_group_line, extract_entity_rels and enrich_relations at producer_commit; the release media block is the promoted contract's fixture payload; dump_version as parse_mb_*_line stamps it (since musicbrainz-ingestion v0.4.0; taken at v0.6.1, 5e2fcc0400ecd24bd76399037f5d940abb2fba76), which is newer than producer_commit, at a dump-shaped example value"
   },
   "migration_transform": "Adds country and release_events to the release fixture payload (plus catalog_numbers, not yet consumed) so downstream projections can carry MusicBrainz's regional release data.",
   "producer_commit": "ada3fead007a4f83eaef55b82265443da3845b31",
