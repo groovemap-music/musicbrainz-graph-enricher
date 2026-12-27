@@ -16,7 +16,7 @@ or any other value is a contract violation.
 The Discogs keys are the ones musicbrainz-ingestion's parser writes unconditionally at the pinned
 producer commit (`src/musicbrainz/jsonl_parser.rs`, `parse_mb_*_line` and `enrich_relations`).
 `dump_version` is newer than that commit: the producer stamps it on every data message from
-v0.6.1 (commit 0fcace8, "stamp dump_version on every MusicBrainz data message"), and its schema
+v0.4.0 (commit 0fcace8, "stamp dump_version on every MusicBrainz data message"), and its schema
 declares it without requiring it, so this service requires it on its own side. The keys are
 published as `contracts/catalog-events/v1/match-keys.json`, which `tests/test_match_keys.py` keeps
 equal to these constants, and `scripts/check-contracts.py` fails when a promoted full fixture lacks
