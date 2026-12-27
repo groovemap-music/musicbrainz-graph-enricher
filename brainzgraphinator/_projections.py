@@ -226,7 +226,12 @@ async def create_relationship_edges(
     stats: dict[str, int],
     dump_version: str | None = None,
 ) -> None:
-    """Project supported MusicBrainz artist relationships, stamped with the record's dump version."""
+    """Project supported MusicBrainz artist relationships, stamped with the record's dump version.
+
+    A relation with an endpoint that is ambiguous for this dump is not written (see
+    `ambiguous_endpoints`) and is counted in `relationships_skipped_ambiguous`.
+    """
+    writable: list[tuple[str, str, str]] = []
     for relation in relations:
         edge_type = MB_RELATIONSHIP_MAP.get(relation.get("type", ""))
         if edge_type is None:
@@ -244,7 +249,13 @@ async def create_relationship_edges(
             continue
         if relation.get("direction") == "backward":
             edge_source_id, edge_target_id = edge_target_id, edge_source_id
+        writable.append((edge_type, edge_source_id, edge_target_id))
 
+    ambiguous = await ambiguous_endpoints(tx, [node_id for _, *ends in writable for node_id in ends]) if writable else {}
+    for edge_type, edge_source_id, edge_target_id in writable:
+        if refuses_endpoints(ambiguous, dump_version, edge_source_id, edge_target_id):
+            _count_ambiguous_endpoint(stats)
+            continue
         # Cypher relationship types cannot be parameters; edge_type is restricted to the map.
         result = await tx.run(
             f"MATCH (a:Artist {{id: $source_id}}) MATCH (b:Artist {{id: $target_id}}) {_edge_merge(edge_type)} {_edge_assertion('$dump_version', '$owner')}",
@@ -465,6 +476,10 @@ def _count_self_reference(stats: dict[str, int], count: int = 1) -> None:
     _count(stats, "relationships_skipped_self_reference", count)
 
 
+def _count_ambiguous_endpoint(stats: dict[str, int], count: int = 1) -> None:
+    _count(stats, "relationships_skipped_ambiguous", count)
+
+
 class Match(StrEnum):
     """How one record related to the Discogs graph; each value is the counter it increments."""
 
@@ -612,9 +627,12 @@ async def lift_contract_block(tx: Any, data_type: str) -> bool:
 # MusicBrainz entity, so two entities (a person and their project, two releases) can resolve to one
 # Discogs node in the same dump. Keeping either would make the graph depend on delivery order, so
 # a dump that links two MBIDs to one node links neither: the node loses every MusicBrainz property
-# (and an artist the relationships only its own records asserted, a release its MusicBrainz media)
-# and keeps the stamp of that dump and `mb_ambiguous_mbids`, the sorted MBIDs that claimed it. The
-# rest of that dump's records for the node are refused. A later dump decides again from scratch.
+# (an artist every MusicBrainz relationship that touches it, a release its MusicBrainz media) and
+# keeps the stamp of that dump and `mb_ambiguous_mbids`, the sorted MBIDs that claimed it. The
+# rest of that dump's records for the node are refused, and so is every relation of that dump with
+# the node at either end, whichever artist's record asserts it: the node does not say which of the
+# MusicBrainz entities it is, so it says nothing about who they relate to. A later dump decides
+# again from scratch.
 #
 # "Same dump" is the node's stamp: a record from a newer dump replaces whatever the node holds, as a
 # re-pointed link should. A record with no usable version counts as one more dump.
@@ -645,23 +663,61 @@ def _ambiguity_cypher(label: str, cleared: list[str]) -> str:
     )
 
 
-# Retract what an ambiguous artist's own records asserted in the dump: drop it from `mb_owners`
-# of the edges that dump stamped, then treat an edge nobody else asserted as the withdrawal sweep
-# would at the end of the dump (delete it, or only unclaim a shared edge, see `_unclaim_only`). An
-# edge another artist's record also asserted keeps its stamp and stays.
+# Retract every MusicBrainz relationship that touches an artist when it becomes ambiguous, whoever's
+# record asserted it: what the node's MusicBrainz entity relates to is unknown. Edges stamped with
+# the ambiguity's dump or an older one go (an older one would only be swept at the end of the dump);
+# one a newer dump already asserted stays, as that dump has not decided yet. Each is treated as the
+# withdrawal sweep treats it: deleted, or only unclaimed when it is a shared edge Discogs may hold
+# (see `_unclaim_only`). Both artists lose `mb_relations_hash`, so the next record of the other one
+# projects its relations again instead of passing the relations digest as unchanged; the edge is
+# written back once the node is no longer ambiguous for the record's dump.
 RETRACT_AMBIGUOUS_RELATIONSHIPS_CYPHER = (
     "MATCH (a:Artist)-[r]-(:Artist) "
-    "WHERE a.id IN $ids AND type(r) IN $types AND r.source = 'musicbrainz' "
-    "  AND coalesce(r.mb_dump_version, '') = $version AND any(o IN coalesce(r.mb_owners, []) WHERE o IN $ids) "
+    "WHERE a.id IN $ids AND type(r) IN $types AND r.source = 'musicbrainz' AND coalesce(r.mb_dump_version, '') <= $version "
     "WITH DISTINCT r "
-    "SET r.mb_owners = [o IN r.mb_owners WHERE NOT o IN $ids] "
-    "WITH r WHERE size(r.mb_owners) = 0 "
     "WITH r, startNode(r) AS s, endNode(r) AS t "
+    "REMOVE s.mb_relations_hash, t.mb_relations_hash "
     f"WITH r, (type(r) IN $shared AND {_unclaim_only('s', 'r', 't')}) AS unclaim "
     "FOREACH (_ IN CASE WHEN unclaim THEN [1] ELSE [] END | SET r.source = null, r.mb_dump_version = null, r.mb_owners = null) "
     "WITH r, unclaim WHERE NOT unclaim "
     "DELETE r"
 )
+
+# Write-lock the artists a relationship write is about to connect, in id order, and read whether
+# each is ambiguous only once it holds the lock. The ambiguity statement locks its node before it
+# retracts the node's edges, so either it commits first and this read sees the mark, or it waits
+# for this write to commit and then retracts what it wrote. Read without the lock, a mark committed
+# between the read and the MERGE would be missed and the edge kept.
+LOCK_ARTIST_ENDPOINTS_CYPHER = (
+    "UNWIND $ids AS id MATCH (n:Artist {id: id}) "
+    "SET n._edge_lock = true REMOVE n._edge_lock "
+    "WITH n WHERE n.mb_ambiguous_mbids IS NOT NULL "
+    "RETURN n.id AS id, n.mb_dump_version AS stamp"
+)
+
+
+async def ambiguous_endpoints(tx: Any, ids: list[str]) -> dict[str, str | None]:
+    """Lock the artists `ids` (see above); return the ambiguous ones, with the dump they are ambiguous in."""
+    if not ids:
+        return {}
+    result = await tx.run(LOCK_ARTIST_ENDPOINTS_CYPHER, ids=sorted(set(ids)))
+    return {str(row["id"]): row["stamp"] async for row in result}
+
+
+def refuses_endpoints(ambiguous: dict[str, str | None], version: str | None, *ids: str) -> bool:
+    """Whether a relation of dump `version` between `ids` touches a node ambiguous for that dump.
+
+    The node is ambiguous for the dump it is stamped with, and refuses that dump's relations and
+    older ones. A newer dump has not decided about it yet, so its relations are written; if that
+    dump finds the node ambiguous too, they are retracted then.
+    """
+    for node_id in ids:
+        if node_id not in ambiguous:
+            continue
+        stamp = ambiguous[node_id]
+        if not (version is not None and (stamp is None or version > stamp)):
+            return True
+    return False
 
 
 def ambiguity_cleared_properties(data_type: str) -> list[str]:
@@ -1042,22 +1098,29 @@ class EdgeRows(NamedTuple):
     expected: dict[str, int]  # how many writable (target-resolved) relations each owner has
     missing: int  # relations that name no target
     self_references: int  # relations whose target resolves to the owner's own node
+    refused: dict[str, int]  # by owner: relations left out for an endpoint ambiguous in their dump
 
 
 def _edge_rows(
     relations: list[tuple[str, dict[str, Any]]],
     versions: dict[str, str | None],
+    ambiguous: dict[str, str | None] | None = None,
 ) -> EdgeRows:
     """Group supported relations into per-edge-type rows in canonical direction.
 
     A relation whose target resolves to the owner's own Discogs id (two MusicBrainz entities that
     share one Discogs id, related to each other) would be a self-loop. It is skipped and, as it can
     never be projected, does not keep its owner's relations incomplete.
+
+    A relation with an endpoint in `ambiguous` that refuses its dump (see `refuses_endpoints`)
+    gets no row but still counts as expected: its owner's relations stay incomplete, so they are
+    projected again once the endpoint is no longer ambiguous.
     """
     by_type: dict[str, list[dict[str, Any]]] = {}
     expected: dict[str, int] = {}
     missing = 0
     self_references = 0
+    refused: dict[str, int] = {}
     for source_discogs_id, relation in relations:
         edge_type = MB_RELATIONSHIP_MAP.get(relation.get("type", ""))
         if edge_type is None:
@@ -1076,10 +1139,23 @@ def _edge_rows(
         edge_source_id, edge_target_id = owner, str(target_discogs_id)
         if relation.get("direction") == "backward":
             edge_source_id, edge_target_id = edge_target_id, edge_source_id
+        if ambiguous and refuses_endpoints(ambiguous, versions.get(owner), edge_source_id, edge_target_id):
+            refused[owner] = refused.get(owner, 0) + 1
+            continue
         by_type.setdefault(edge_type, []).append(
             {"owner": owner, "source_id": edge_source_id, "target_id": edge_target_id, "dump_version": versions.get(owner)}
         )
-    return EdgeRows(by_type, expected, missing, self_references)
+    return EdgeRows(by_type, expected, missing, self_references, refused)
+
+
+def relation_endpoints(relations: list[tuple[str, dict[str, Any]]]) -> list[str]:
+    """The Discogs ids of every artist the supported, writable relations connect."""
+    ids: set[str] = set()
+    for owner, relation in relations:
+        target = relation.get("target_discogs_artist_id")
+        if MB_RELATIONSHIP_MAP.get(relation.get("type", "")) is not None and target is not None:
+            ids.update((str(owner), str(target)))
+    return sorted(ids)
 
 
 async def create_relationship_edges_batch(
@@ -1087,17 +1163,24 @@ async def create_relationship_edges_batch(
     relations: list[tuple[str, dict[str, Any]]],
     stats: dict[str, int],
     versions: dict[str, str | None] | None = None,
+    ambiguous: dict[str, str | None] | None = None,
 ) -> dict[str, bool]:
     """Project supported relationships for many source artists, one UNWIND per edge type.
 
     Each edge is stamped with its owner's dump version (`versions`, by owner). Returns, per source
     artist, whether every supported relation was projected. A relation whose target is missing or
     not yet in the graph leaves its artist incomplete; one with no target id cannot be written, so it
-    does not (it is counted in `relationships_skipped_missing_side`).
+    does not (it is counted in `relationships_skipped_missing_side`). A relation with an endpoint
+    ambiguous for its dump is not written and leaves its artist incomplete (it is counted in
+    `relationships_skipped_ambiguous`). `ambiguous` is what `ambiguous_endpoints` returned for these
+    relations in this transaction; when omitted, the endpoints are locked and read here.
     """
-    by_type, expected, missing, self_references = _edge_rows(relations, versions or {})
+    if ambiguous is None:
+        ambiguous = await ambiguous_endpoints(tx, relation_endpoints(relations))
+    by_type, expected, missing, self_references, refused = _edge_rows(relations, versions or {}, ambiguous)
     stats["relationships_skipped_missing_side"] += missing
     _count_self_reference(stats, self_references)
+    _count_ambiguous_endpoint(stats, sum(refused.values()))
 
     projected: dict[str, int] = {}
     for edge_type, rows in by_type.items():
@@ -1161,7 +1244,7 @@ async def enrich_artists_batch(tx: Any, records: list[dict[str, Any]], stats: di
         relations=True,
     )
     relations: list[tuple[str, dict[str, Any]]] = []
-    unchanged: list[tuple[str, dict[str, Any]]] = []
+    unchanged: dict[str, tuple[str, list[dict[str, Any]]]] = {}
     digests: dict[str, str] = {}
     versions: dict[str, str | None] = {}
     for record, outcome in zip(records, outcomes, strict=True):
@@ -1173,21 +1256,33 @@ async def enrich_artists_batch(tx: Any, records: list[dict[str, Any]], stats: di
         digest = payload_hash(record_relations)
         if REPLAY_GATE and outcome.stored_relations_hash == digest:
             if versions[owner] is not None:
-                unchanged.extend((owner, relation) for relation in record_relations)
+                unchanged[owner] = (digest, record_relations)
             continue
         digests[owner] = digest
         relations.extend((owner, relation) for relation in record_relations)
 
-    if unchanged:
-        await stamp_relationship_edges_batch(tx, unchanged, versions)
+    unchanged_pairs = [(owner, relation) for owner, (_, owned) in unchanged.items() for relation in owned]
+    ambiguous = await ambiguous_endpoints(tx, relation_endpoints([*unchanged_pairs, *relations])) if unchanged_pairs or relations else {}
+    # An unchanged relation set that touches an ambiguous endpoint is not only stamped: it goes
+    # through the projection below, which leaves the refused relation out and the set incomplete.
+    for owner in _edge_rows(unchanged_pairs, versions, ambiguous).refused:
+        digest, owned = unchanged.pop(owner)
+        digests[owner] = digest
+        relations.extend((owner, relation) for relation in owned)
+    unchanged_pairs = [(owner, relation) for owner, (_, owned) in unchanged.items() for relation in owned]
+
+    if unchanged_pairs:
+        await stamp_relationship_edges_batch(tx, unchanged_pairs, versions)
     if digests:
-        complete = await create_relationship_edges_batch(tx, relations, stats, versions)
-        done = [{"id": owner, "hash": digest} for owner, digest in digests.items() if complete.get(owner, True)]
-        if done:
-            await tx.run(
-                "UNWIND $rows AS row MATCH (a:Artist {id: row.id}) SET a.mb_relations_hash = row.hash",
-                rows=done,
-            )
+        complete = await create_relationship_edges_batch(tx, relations, stats, versions, ambiguous)
+        # An incomplete set loses its stored digest (it may be this one, for a set moved off the
+        # stamping path above), so the next record of the artist projects it again.
+        rows = [{"id": owner, "hash": digest if complete.get(owner, True) else None} for owner, digest in digests.items()]
+        await tx.run(
+            "UNWIND $rows AS row MATCH (a:Artist {id: row.id}) WHERE coalesce(a.mb_relations_hash, '') <> coalesce(row.hash, '') "
+            "SET a.mb_relations_hash = row.hash",
+            rows=rows,
+        )
     return [outcome.match for outcome in outcomes]
 
 
@@ -1421,12 +1516,21 @@ async def withdraw_stale_relationships(
 # Before `source` was part of the MERGE pattern, a MusicBrainz membership merged onto the Discogs
 # edge between the same two artists and relabelled it `source: 'musicbrainz'`, so the graph
 # reported a Discogs membership as MusicBrainz's. Such an edge is the only MEMBER_OF between its
-# artists, carries `source: 'musicbrainz'` and no `mb_created`. The split gives it back to Discogs
-# (the MusicBrainz properties are removed) and writes the MusicBrainz assertion as an edge of its
-# own, `mb_created`, with the same stamp and owners: the shape a fresh write gives the pair now.
-# A membership Discogs took over after MusicBrainz created it has the same shape and splits the
-# same way; one MusicBrainz created before `mb_created` existed does too, which leaves a plain
-# edge Discogs never asserted, as withdrawing it always did.
+# artists, carries `source: 'musicbrainz'` and no `mb_created`. The split writes the MusicBrainz
+# assertion as an edge of its own, `mb_created`, with the same stamp and owners: the shape a fresh
+# write gives the pair now. The old edge loses its MusicBrainz properties and stays as Discogs'.
+#
+# The split cannot tell whether Discogs asserts that old edge. The same shape is left by a Discogs
+# membership the old MERGE took over, by one Discogs took over after MusicBrainz created it, and by
+# a membership only MusicBrainz ever asserted, written before `mb_created` existed. So the edge it
+# gives back carries `mb_created: true` (unattributed): the mark the Discogs enricher's own
+# statements resolve, pinned in contracts/discogs-memberships (DISCOGS_MEMBERSHIPS in the tests).
+# Its MERGE of a membership a record lists removes the mark, and its prune of one a record no
+# longer lists deletes the edge, as it deletes every edge without `source: 'musicbrainz'`. Until
+# Discogs writes one of the two artists again, a source-less edge with `mb_created` reads as
+# "unattributed", not as Discogs'. Nothing here reads that mark: beside it, the MusicBrainz edge is
+# still deleted when MusicBrainz withdraws it (`_unclaim_only` counts any source-less edge as
+# Discogs'), and the marked edge itself is never touched.
 _SHARED_MEMBERSHIP = f"r.source = '{RELATIONSHIP_SOURCE}' AND {_unclaim_only('s', 'r', 't')}"
 
 
@@ -1449,7 +1553,7 @@ async def split_shared_memberships(tx: Any, *, limit: int | None = None) -> tupl
         f"UNWIND $ids AS id MATCH (s:Artist)-[r:MEMBER_OF]->(t:Artist) WHERE elementId(r) = id AND {_SHARED_MEMBERSHIP} "
         f"CREATE (s)-[m:MEMBER_OF {{source: '{RELATIONSHIP_SOURCE}', mb_created: true}}]->(t) "
         "SET m.mb_dump_version = r.mb_dump_version, m.mb_owners = r.mb_owners "
-        "REMOVE r.source, r.mb_dump_version, r.mb_owners "
+        "REMOVE r.source, r.mb_dump_version, r.mb_owners SET r.mb_created = true "
         "RETURN count(*) AS n",
         ids=candidates,
     )

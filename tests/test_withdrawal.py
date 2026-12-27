@@ -142,7 +142,8 @@ async def test_a_per_message_write_carries_the_record_version() -> None:
     await _projections.enrich_artist(tx, record, stats())
 
     assert tx.calls[0][1]["mb_dump_version"] == "20261201"
-    edge_query, edge_parameters = tx.calls[1]
+    assert tx.calls[1] == (_projections.LOCK_ARTIST_ENDPOINTS_CYPHER, {"ids": ["1", "2"]})
+    edge_query, edge_parameters = tx.calls[2]
     assert "MERGE (a)-[r:TAUGHT {source: 'musicbrainz'}]->(b) ON CREATE SET r.mb_created = true SET r.mb_owners = CASE" in edge_query
     assert ", r.mb_dump_version = CASE" in edge_query
     assert edge_parameters["dump_version"] == "20261201"

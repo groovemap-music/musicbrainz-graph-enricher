@@ -250,7 +250,7 @@ async def test_a_self_reference_does_not_keep_the_relations_incomplete() -> None
     assert counters["relationships_skipped_self_reference"] == 1
 
 
-async def test_edges_record_their_owner_so_a_refusal_retracts_only_its_own() -> None:
+async def test_edges_record_their_owner_and_a_refusal_retracts_every_edge_on_the_node() -> None:
     tx = ScriptedTx()
     relations = [("8", {"type": "member of band", "target_discogs_artist_id": "7", "direction": "backward"})]
 
@@ -261,8 +261,81 @@ async def test_edges_record_their_owner_so_a_refusal_retracts_only_its_own() -> 
     assert "THEN [row.owner]" in query  # a newer dump starts the list again
     assert "[o IN coalesce(r.mb_owners, []) WHERE o <> row.owner] + [row.owner]" in query  # the same dump adds to it
     retract = _projections.RETRACT_AMBIGUOUS_RELATIONSHIPS_CYPHER
-    assert "SET r.mb_owners = [o IN r.mb_owners WHERE NOT o IN $ids]" in retract
-    assert "WITH r WHERE size(r.mb_owners) = 0" in retract
+    # Re-judge F3: whoever owns the edge, not only the ambiguous artist's own assertions.
+    assert "mb_owners" not in retract.split("FOREACH")[0]
+    assert "coalesce(r.mb_dump_version, '') <= $version" in retract
+    assert "REMOVE s.mb_relations_hash, t.mb_relations_hash" in retract
+
+
+def endpoint_lock(ambiguous: dict[str, str | None]) -> Any:
+    """Answer the endpoint lock: the locked ids that are ambiguous, with their stamp."""
+
+    def answer(parameters: dict[str, Any]) -> list[dict[str, Any]]:
+        return [{"id": node_id, "stamp": ambiguous[node_id]} for node_id in parameters["ids"] if node_id in ambiguous]
+
+    return answer
+
+
+TEACHER = {"type": "teacher", "target_discogs_artist_id": "7", "direction": "forward"}
+FOUNDER = {"type": "founder", "target_discogs_artist_id": "9", "direction": "forward"}
+
+
+@pytest.mark.parametrize(
+    ("version", "refused"),
+    [(V, True), ("20261101", True), (None, True), ("20270101", False)],
+    ids=["same-dump", "older-dump", "no-version", "newer-dump"],
+)
+async def test_a_relation_to_an_ambiguous_node_is_not_written(version: str | None, refused: bool) -> None:
+    # Re-judge F3: C taught 7 was written although 7 was refused as ambiguous in the same dump.
+    tx = ScriptedTx([("_edge_lock", endpoint_lock({"7": V}))])
+    counters = stats()
+
+    await _projections.create_relationship_edges(tx, "1", [TEACHER, FOUNDER], counters, version)
+
+    (lock,) = [p for q, p in tx.calls if "_edge_lock" in q]
+    assert lock["ids"] == ["1", "7", "9"]  # every endpoint, locked in id order
+    merged = [p["target_id"] for q, p in tx.calls if "MERGE (a)-[r:" in q]
+    assert merged == (["9"] if refused else ["7", "9"])
+    assert counters.get("relationships_skipped_ambiguous", 0) == int(refused)
+
+
+async def test_a_batch_leaves_a_relation_to_an_ambiguous_node_out_and_its_owner_incomplete() -> None:
+    tx = ScriptedTx([("_edge_lock", endpoint_lock({"7": V}))])
+    counters = stats()
+    relations = [("1", TEACHER), ("1", FOUNDER), ("2", FOUNDER)]
+
+    complete = await _projections.create_relationship_edges_batch(tx, relations, counters, {"1": V, "2": V})
+
+    merged = [row for q, p in tx.calls if "MERGE (a)-[r:" in q for row in p["rows"]]
+    assert sorted((row["owner"], row["target_id"]) for row in merged) == [("1", "9"), ("2", "9")]
+    assert counters["relationships_skipped_ambiguous"] == 1
+    # Owner 1's relations are retried once 7 is no longer ambiguous; owner 2's are not.
+    assert complete["1"] is False
+
+
+async def test_an_unchanged_relation_set_that_touches_an_ambiguous_node_is_projected_again() -> None:
+    record = {"id": "mbid-C", "discogs_artist_id": "1", "dump_version": V, "relations": [TEACHER, FOUNDER]}
+    digest = _projections.payload_hash(record["relations"])
+
+    def unchanged_gate(parameters: dict[str, Any]) -> list[dict[str, Any]]:
+        return [
+            {"idx": row["idx"], "changed": False, "stale": False, "ambiguous": False, "held_mbid": "mbid-C", "relations_hash": digest}
+            for row in parameters["rows"]
+        ]
+
+    tx = ScriptedTx([("_edge_lock", endpoint_lock({"7": V})), ("AS held_mbid", unchanged_gate)])
+    counters = stats()
+
+    await _projections.enrich_artists_batch(tx, [record], counters)
+
+    # Not only stamped: the digest said unchanged, but the relation to 7 must not stay in the graph,
+    # and the stored digest is dropped so the set is projected again once 7 is resolved.
+    assert not tx.queries("WHERE r.source = 'musicbrainz' AND row.dump_version IS NOT NULL")
+    merged = [row["target_id"] for q, p in tx.calls if "MERGE (a)-[r:" in q for row in p["rows"]]
+    assert merged == ["9"]
+    (hashes,) = [p["rows"] for q, p in tx.calls if "SET a.mb_relations_hash = row.hash" in q]
+    assert hashes == [{"id": "1", "hash": None}]
+    assert counters["relationships_skipped_ambiguous"] == 1
 
 
 # ── Delivery and counters ────────────────────────────────────────────────

@@ -110,7 +110,9 @@ Discogs ids of the artists whose records asserted them in that dump (a relation 
 both its artists' records). Backward MusicBrainz relations swap their endpoints before creation
 so the stored edge follows the canonical direction. A relation whose target resolves to the
 artist's own Discogs id (two MusicBrainz entities on one Discogs id, related to each other) would
-be a self-loop: it is skipped and counted as `relationships_skipped_self_reference`.
+be a self-loop: it is skipped and counted as `relationships_skipped_self_reference`. A relation
+with an endpoint that is [ambiguous](#one-discogs-id-two-musicbrainz-entities) for the relation's
+dump is skipped too, and counted as `relationships_skipped_ambiguous`.
 
 ### Memberships Discogs also asserts
 
@@ -128,20 +130,59 @@ between them:
 | A `source: 'musicbrainz'` edge with `mb_created`, no Discogs edge beside it | Only MusicBrainz asserts it | Deleted |
 | A `source: 'musicbrainz'` edge beside a Discogs edge (no `source`) | Each catalog asserts it on its own edge | The MusicBrainz edge is deleted, whether or not it still has `mb_created` |
 | One `source: 'musicbrainz'` edge without `mb_created` | Discogs reached it through its own MERGE when MusicBrainz created it first, so it holds both assertions | Loses `source`, `mb_dump_version` and `mb_owners` and stays, as Discogs' |
+| An edge with no `source` and `mb_created: true` | Unattributed: left by the [startup split](#startup-split), which cannot tell whether Discogs asserts it | Untouched. It still counts as a Discogs edge beside a MusicBrainz one, so that edge is deleted |
 
-The Discogs enricher removes `mb_created` from every edge its MERGE matches, and sets it on a
-`source: 'musicbrainz'` edge when Discogs drops the membership, handing it back to this service; it
-never deletes an edge that carries `source: 'musicbrainz'`.
+These rules rest on the Discogs enricher's own statements, which this repository pins byte for byte
+from a `discogs-graph-enricher` commit in
+[`contracts/discogs-memberships/v1`](../contracts/discogs-memberships/v1/contract.json). Each
+Discogs artist write first prunes, then merges, in one transaction:
 
-**Startup split.** Before this rule, the MERGE set `source` after matching, so a MusicBrainz
-membership took over the Discogs edge and relabelled it. At startup, before any consumer starts,
-the service splits every edge in the last row's state: the edge loses its MusicBrainz properties
-and goes back to Discogs, and a new `source: 'musicbrainz'`, `mb_created` edge beside it takes
-over its stamp and owners. It runs in chunks of 1000, locks and re-reads each candidate as the
-withdrawal sweep does, and logs `relationships_split`; once every edge is split it finds nothing.
-A failure stops startup. The split cannot tell an edge Discogs took over, or one it had before,
-from a membership only MusicBrainz asserted before `mb_created` existed: such a membership also
-leaves a plain edge, which withdrawing it always did.
+- Its MERGE of a membership a record lists matches every `MEMBER_OF` between the two artists,
+  whatever its `source`, and removes `mb_created` from each.
+- Its prune of a membership a record no longer lists marks a `source: 'musicbrainz'` edge
+  `mb_created`, handing it back to this service, and deletes every other edge, the unattributed
+  ones included. It never deletes an edge that carries `source: 'musicbrainz'`.
+
+`just contract-check` fails when the pinned statements stop doing either, and the integration
+tests run the pinned statements wherever Discogs writes a membership. To move the pin, run
+`uv run python scripts/pin-discogs-memberships.py <discogs-graph-enricher checkout> <commit>`; it
+reads the files at that commit with `git show`, not from the working tree.
+
+#### Startup split
+
+Before this rule, the MERGE set `source` after matching, so a MusicBrainz membership took over the
+Discogs edge and relabelled it. At startup, before any consumer starts, the service splits every
+edge in the third row's state: a new `source: 'musicbrainz'`, `mb_created` edge beside it takes
+over its stamp and owners, and the old edge loses its MusicBrainz properties. It runs in chunks of
+1000, locks and re-reads each candidate as the withdrawal sweep does, and logs
+`relationships_split`; once every edge is split it finds nothing. A failure stops startup.
+
+The split cannot tell what the old edge was. Discogs may assert it (a Discogs membership the old
+MERGE took over, or one Discogs took over after MusicBrainz created it), or it may be a membership
+only MusicBrainz ever asserted, written before `mb_created` existed. So the old edge keeps no
+`source` but gets `mb_created: true`: it is **unattributed**, and readers that count Discogs
+memberships should leave out an edge with no `source` that carries `mb_created`. The mark is
+cleared by the Discogs enricher's next write of either artist: its MERGE removes the mark when the
+record lists the membership, and its prune deletes the edge when it does not. When MusicBrainz
+withdraws its own edge in the meantime, the unattributed edge stays, still marked.
+
+The Discogs enricher writes an artist only when its version gate lets the record through: a record
+whose content and projection are unchanged is skipped, prune included. So a routine Discogs load
+does **not** clear the marks. What clears them is a Discogs load that re-projects every artist:
+
+- **Upgrading `discogs-graph-enricher` from a release before v0.11.0.** Those releases wrote no
+  `projection_version`, so the first Discogs load after the upgrade re-projects every artist and
+  clears every mark. Run the split first: upgrade this service and let it start before that load.
+- **A graph that already had that re-projection before the split ran** keeps its marks. They clear
+  only as Discogs edits the artists involved, or at the next load after the Discogs enricher raises
+  its `PROJECTION_VERSION`, which re-projects every record once.
+
+A graph v0.7.0 already split carries no marks: that release left the old edge plain, and nothing
+now tells it from a Discogs edge. The same Discogs re-projection still deletes the ones Discogs
+does not list.
+
+The marks still left can be counted with
+`MATCH ()-[r:MEMBER_OF]->() WHERE r.source IS NULL AND r.mb_created IS NOT NULL RETURN count(r)`.
 
 ```mermaid
 flowchart TD
@@ -241,11 +282,18 @@ of them**, whatever the order and batching:
   fields, `mb_hash`, an artist's `mb_relations_hash`, a release's media summary and its
   musicbrainz `ISSUED_ON` edges). It keeps `mb_dump_version`, stamped with that dump, and gains
   `mb_ambiguous_mbids`, the sorted MBIDs that claimed it.
-- An artist's relationships that only its own records asserted in that dump are retracted: each
-  edge drops the artist from `mb_owners`, and an edge left with no owner is deleted (or, for a
-  `MEMBER_OF` that holds Discogs' assertion too, loses only its MusicBrainz claim), exactly as the
-  withdrawal sweep would treat it (see
-  [memberships Discogs also asserts](#memberships-discogs-also-asserts)). An edge another artist's record also asserted stays.
+- Every MusicBrainz relationship that touches the artist is retracted, whichever artist's record
+  asserted it: the node does not say which of the entities it is, so it says nothing about who
+  they relate to. An edge stamped with that dump or an older one is deleted (or, for a `MEMBER_OF`
+  that holds Discogs' assertion too, loses only its MusicBrainz claim), exactly as the withdrawal
+  sweep would treat it (see [memberships Discogs also asserts](#memberships-discogs-also-asserts)).
+  An edge a newer dump already asserted stays until that dump decides. Discogs' own edges are
+  never touched.
+- No relation of that dump (or an older one) is written to the node afterwards, from either end:
+  it is skipped and counted as `relationships_skipped_ambiguous`. A relationship write locks both
+  artists before it reads whether either is ambiguous, so a refusal committed at the same moment
+  is never missed. The other artist's relations are projected again with its next record (its
+  relations digest is dropped), so the edge comes back once a newer dump links the node.
 - Every record of that dump for the node is refused, counted as
   `entities_skipped_ambiguous_match`, and logged at warning level with all the MBIDs the first
   time each one is seen; a replay of the same dump writes nothing.
@@ -373,6 +421,7 @@ properties and edges are authoritative in
 The health response exposes `entities_enriched`, `entities_skipped_no_discogs_match`,
 `entities_skipped_ambiguous_match`, `relationships_created`, `relationships_updated`,
 `relationships_skipped_missing_side`, `relationships_skipped_self_reference`,
+`relationships_skipped_ambiguous`,
 `replays_skipped_unchanged`, `records_skipped_older`, `entities_withdrawn`,
 `relationships_withdrawn`, and `contract_violations` (records dead-lettered for a missing
 [match key](#match-keys); the per-stream counts are the payload's top-level `contract_violations`).

@@ -37,6 +37,15 @@ class Rows:
         return gen()
 
 
+def answer_writes(rows: Rows) -> Any:
+    """`tx.run` side effect: the endpoint lock finds no ambiguous artist, every other statement gets `rows`."""
+
+    async def run(query: str, **_: Any) -> Rows:
+        return Rows([]) if query == _projections.LOCK_ARTIST_ENDPOINTS_CYPHER else rows
+
+    return run
+
+
 class Delivery:
     def __init__(self, body: dict[str, Any]) -> None:
         self.body = dumps(body)
@@ -199,7 +208,7 @@ async def test_releases_batch_projects_media_once_for_the_batch() -> None:
 
 async def test_relationship_batch_groups_by_type_and_counts_outcomes() -> None:
     tx = AsyncMock()
-    tx.run.return_value = Rows([{"owner": "1", "matched": 3}], created=2)
+    tx.run.side_effect = answer_writes(Rows([{"owner": "1", "matched": 3}], created=2))
     stats = dict.fromkeys(service.enrichment_stats, 0)
     relations = [
         ("1", {"type": "member of band", "target_discogs_artist_id": 2}),
@@ -212,7 +221,8 @@ async def test_relationship_batch_groups_by_type_and_counts_outcomes() -> None:
     complete = await _projections.create_relationship_edges_batch(tx, relations, stats)
 
     assert complete == {"1": True}  # all three writable relations matched; the null target cannot be written
-    assert tx.run.await_count == 1
+    assert tx.run.await_count == 2  # the endpoint lock, then one MERGE for the one edge type
+    assert tx.run.await_args_list[0].kwargs["ids"] == ["1", "2", "3", "4"]
     assert tx.run.await_args.kwargs["rows"][2] == {"owner": "1", "source_id": "4", "target_id": "1", "dump_version": None}
     assert stats["relationships_created"] == 2
     assert stats["relationships_updated"] == 1
@@ -314,7 +324,7 @@ async def test_both_write_paths_compute_the_same_digest_for_every_entity() -> No
 
 async def test_a_relation_without_a_target_does_not_keep_its_artist_incomplete() -> None:
     tx = AsyncMock()
-    tx.run.return_value = Rows([{"owner": "1", "matched": 1}], created=1)
+    tx.run.side_effect = answer_writes(Rows([{"owner": "1", "matched": 1}], created=1))
     stats = dict.fromkeys(service.enrichment_stats, 0)
     relations = [
         ("1", {"type": "member of band", "target_discogs_artist_id": "2", "direction": "forward"}),
@@ -326,7 +336,7 @@ async def test_a_relation_without_a_target_does_not_keep_its_artist_incomplete()
 
     assert complete == {"1": True}  # nothing writable is left for either artist
     assert stats["relationships_skipped_missing_side"] == 2  # the unresolved targets are still counted
-    assert tx.run.await_count == 1  # artist 3 has nothing to write
+    assert tx.run.await_count == 2  # the endpoint lock and one MERGE: artist 3 has nothing to write
 
 
 async def test_a_resolved_target_missing_from_the_graph_still_leaves_the_artist_incomplete() -> None:

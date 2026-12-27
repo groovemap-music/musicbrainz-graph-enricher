@@ -1,0 +1,49 @@
+{
+  "contract": "groovemap.discogs-graph-enricher.memberships",
+  "version": 1,
+  "description": "The statements the Discogs enricher writes and prunes MEMBER_OF with, byte for byte from source.json's producer_commit. Each artist batch runs both prunes, then both merges, in one transaction. This service's withdrawal relies on them: a Discogs MERGE matches any MEMBER_OF between the two artists and removes mb_created, and a prune marks an edge with source 'musicbrainz' mb_created and deletes every other edge the record no longer lists.",
+  "order": [
+    "prune_members",
+    "prune_groups",
+    "merge_members",
+    "merge_groups"
+  ],
+  "statements": {
+    "prune_members": {
+      "source": "graphinator/relationship_projection.py PRUNE_MEMBERS_CYPHER",
+      "parameter": "records",
+      "row": {
+        "key": "the record's artist id",
+        "keep": "the ids its members list"
+      },
+      "cypher": "\n    UNWIND $records AS record\n    MATCH (n:Artist {id: record.key})<-[rel:MEMBER_OF]-(t:Artist)\n    WHERE NOT t.id IN record.keep\n    SET rel._prune_lock = true\n    REMOVE rel._prune_lock\n    FOREACH (_ IN CASE WHEN rel.source = 'musicbrainz' THEN [1] ELSE [] END | SET rel.mb_created = true)\n    WITH rel\n    WHERE coalesce(rel.source, '') <> 'musicbrainz'\n    DELETE rel\n    "
+    },
+    "prune_groups": {
+      "source": "graphinator/relationship_projection.py PRUNE_GROUPS_CYPHER",
+      "parameter": "records",
+      "row": {
+        "key": "the record's artist id",
+        "keep": "the ids its groups list"
+      },
+      "cypher": "\n    UNWIND $records AS record\n    MATCH (n:Artist {id: record.key})-[rel:MEMBER_OF]->(t:Artist)\n    WHERE NOT t.id IN record.keep\n    SET rel._prune_lock = true\n    REMOVE rel._prune_lock\n    FOREACH (_ IN CASE WHEN rel.source = 'musicbrainz' THEN [1] ELSE [] END | SET rel.mb_created = true)\n    WITH rel\n    WHERE coalesce(rel.source, '') <> 'musicbrainz'\n    DELETE rel\n    "
+    },
+    "merge_members": {
+      "source": "graphinator/batch_projection.py write_artists, line 217",
+      "parameter": "members",
+      "row": {
+        "artist_id": "the record's artist id (the group)",
+        "member_id": "a listed member's id"
+      },
+      "cypher": "\n            UNWIND $members AS rel\n            MATCH (a:Artist {id: rel.artist_id})\n            MERGE (m:Artist {id: rel.member_id})\n            MERGE (m)-[r:MEMBER_OF]->(a)\n            REMOVE r.mb_created\n            "
+    },
+    "merge_groups": {
+      "source": "graphinator/batch_projection.py write_artists, line 241",
+      "parameter": "groups",
+      "row": {
+        "artist_id": "the record's artist id (the member)",
+        "group_id": "a listed group's id"
+      },
+      "cypher": "\n            UNWIND $groups AS rel\n            MATCH (a:Artist {id: rel.artist_id})\n            MERGE (g:Artist {id: rel.group_id})\n            MERGE (a)-[r:MEMBER_OF]->(g)\n            REMOVE r.mb_created\n            "
+    }
+  }
+}

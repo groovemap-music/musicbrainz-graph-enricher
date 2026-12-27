@@ -207,6 +207,7 @@ enrichment_stats = {
     "relationships_updated": 0,
     "relationships_skipped_missing_side": 0,
     "relationships_skipped_self_reference": 0,
+    "relationships_skipped_ambiguous": 0,
     "replays_skipped_unchanged": 0,
     "records_skipped_older": 0,
     "entities_withdrawn": 0,

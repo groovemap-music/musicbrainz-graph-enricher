@@ -1,0 +1,10 @@
+{
+  "contract_sha256": "3cecc9117f84b17ffdec48344fe5b419d40832ff0dbd897b6e0be7c0e7aff7f0",
+  "producer_commit": "0cb30ca9daefa43e85d810d72a442105610e233e",
+  "producer_files_sha256": {
+    "graphinator/batch_projection.py": "51be2be06edf4a3dcab5cd6e96240b07907a54d71d7fa31de4a552b69e9294b4",
+    "graphinator/relationship_projection.py": "7e7b4425ecbdfe73713965dd7f9c706e83a8d072ee618d6480d668afb8e9ba86"
+  },
+  "producer_repository": "https://github.com/groovemap-music/discogs-graph-enricher",
+  "refresh": "uv run python scripts/pin-discogs-memberships.py <discogs-graph-enricher checkout> <commit>"
+}

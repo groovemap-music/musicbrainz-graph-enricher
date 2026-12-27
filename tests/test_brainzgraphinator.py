@@ -431,7 +431,7 @@ class TestRelationshipEdges:
         relations = [{"type": "member of band", "target_discogs_artist_id": 67890}]
         with patch.dict(bgmod.enrichment_stats, CLEAN_STATS):
             await create_relationship_edges(mock_tx, 12345, relations)
-            mock_tx.run.assert_called_once()
+            assert mock_tx.run.call_count == 2  # the endpoint lock, then the MERGE
             cypher = mock_tx.run.call_args[0][0]
             assert "MERGE (a)-[r:MEMBER_OF {source: 'musicbrainz'}]->(b)" in cypher
             assert bgmod.enrichment_stats["relationships_created"] == 1
@@ -463,7 +463,7 @@ class TestRelationshipEdges:
         ]
         with patch.dict(bgmod.enrichment_stats, CLEAN_STATS):
             await create_relationship_edges(mock_tx, 12345, relations)
-            assert mock_tx.run.call_count == 3
+            assert mock_tx.run.call_count == 4  # one endpoint lock for all of them, then a MERGE each
             assert bgmod.enrichment_stats["relationships_created"] == 3
 
     @pytest.mark.asyncio
