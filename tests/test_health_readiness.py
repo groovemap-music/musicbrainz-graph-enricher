@@ -291,6 +291,7 @@ class TestMainHealthAtEachStartupStep:
             patch.object(bgmod, "completed_files", set()),
             patch.object(bgmod, "consumer_watch_started_at", 0.0),
             patch.object(bgmod, "split_shared_memberships", AsyncMock(side_effect=lambda: observe("split") or 0)),
+            patch.object(bgmod, "ensure_record_ledger", AsyncMock(side_effect=lambda: observe("ledger"))),
             patch.object(bgmod, "declare_stream_queue", AsyncMock(return_value=queue)),
             patch.object(bgmod, "cancel_all_consumers", AsyncMock()),
             patch.object(bgmod, "close_rabbitmq_connection", AsyncMock()),
@@ -306,6 +307,7 @@ class TestMainHealthAtEachStartupStep:
         assert [step for step, _, _ in before_ready] == [
             "neo4j-test",
             "split",
+            "ledger",
             "amqp-attempt-1",
             "amqp-attempt-2",
             *(f"consume-musicbrainz-graph-enricher-{data_type}" for data_type in MUSICBRAINZ_DATA_TYPES),

@@ -242,7 +242,9 @@ def test_a_persisted_contract_violation_keeps_the_service_unhealthy() -> None:
     assert data["status"] == "unhealthy"
     assert data["contract_violation_types"] == ["releases"]
     assert data["contract_violations"]["releases"] == 3
-    assert data["current_task"].startswith("CONTRACT VIOLATION")
+    assert data["current_task"].startswith("WITHDRAWAL BLOCKED")
+    # Not yet decided by a signal: a dead letter is the only thing that blocks before one.
+    assert data["withdrawal_blocked"] == {"releases": {"version": None, "reason": "dead_lettered"}}
 
 
 def test_health_follows_the_persisted_flag_not_the_process_count() -> None:

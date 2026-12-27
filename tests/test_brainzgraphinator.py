@@ -769,6 +769,39 @@ class TestConfig:
         with patch.dict("os.environ", {**self._BASE_ENV, "HEALTH_PORT": value}, clear=False), pytest.raises(ValueError, match="Invalid HEALTH_PORT"):
             BrainzgraphinatorConfig.from_env()
 
+    def test_withdrawal_settings_default_to_sweeping_with_the_share_guard(self) -> None:
+        from brainzgraphinator.config import BrainzgraphinatorConfig
+
+        with patch.dict("os.environ", self._BASE_ENV, clear=False):
+            for name in ("MB_WITHDRAWAL", "MB_WITHDRAWAL_MAX_SHARE", "MB_WITHDRAWAL_SHARE_FLOOR"):
+                os.environ.pop(name, None)
+            cfg = BrainzgraphinatorConfig.from_env()
+        assert (cfg.withdrawal, cfg.withdrawal_max_share, cfg.withdrawal_share_floor) == ("true", 0.05, 100)
+
+    @pytest.mark.parametrize(("raw", "mode"), [("false", "false"), (" Log-Only ", "log-only"), ("TRUE", "true")])
+    def test_withdrawal_mode_is_read_case_insensitively(self, raw: str, mode: str) -> None:
+        from brainzgraphinator.config import BrainzgraphinatorConfig
+
+        with patch.dict("os.environ", {**self._BASE_ENV, "MB_WITHDRAWAL": raw}, clear=False):
+            assert BrainzgraphinatorConfig.from_env().withdrawal == mode
+
+    @pytest.mark.parametrize(
+        ("name", "value"),
+        [
+            ("MB_WITHDRAWAL", "off"),
+            ("MB_WITHDRAWAL", ""),
+            ("MB_WITHDRAWAL_MAX_SHARE", "1.5"),
+            ("MB_WITHDRAWAL_MAX_SHARE", "-0.1"),
+            ("MB_WITHDRAWAL_SHARE_FLOOR", "-1"),
+        ],
+    )
+    def test_an_invalid_withdrawal_setting_stops_startup(self, name: str, value: str) -> None:
+        """A typo must not silently leave the sweep on, or off."""
+        from brainzgraphinator.config import BrainzgraphinatorConfig
+
+        with patch.dict("os.environ", {**self._BASE_ENV, name: value}, clear=False), pytest.raises(ValueError, match=f"Invalid {name}"):
+            BrainzgraphinatorConfig.from_env()
+
     def test_config_from_env_missing_raises(self) -> None:
         """Config raises ValueError when required env vars missing."""
         from brainzgraphinator.config import BrainzgraphinatorConfig
@@ -1814,7 +1847,7 @@ class TestMainNeo4jFailure:
         ):
             assert await main() == bgmod.EXIT_STARTUP_FAILED
 
-        assert "contract-violation state" in str(mock_logger.error.call_args_list)
+        assert "withdrawal state" in str(mock_logger.error.call_args_list)
 
 
 class TestMainAmqpRetryExhausted:

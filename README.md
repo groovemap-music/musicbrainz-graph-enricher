@@ -94,7 +94,12 @@ in its own transaction. See [record processing](docs/musicbrainz-sync.md#record-
 `file_complete` and `extraction_complete` events mark an entity stream complete and schedule
 its consumer for cancellation. `extraction_complete` first withdraws the MusicBrainz properties
 and relationships its dump no longer asserts, using the `dump_version` every write stamps (see
-[graph enrichment](docs/graph-enrichment.md#dump-versions-and-withdrawal)). On process shutdown, consumers are cancelled before database
+[graph enrichment](docs/graph-enrichment.md#dump-versions-and-withdrawal)). It does so only for a
+dump applied in full: a dead-lettered record of the stream, a `record_counts` shortfall, or a sweep
+larger than `MB_WITHDRAWAL_MAX_SHARE` refuses it, logs the reason at error level and reports
+`unhealthy` until a newer dump sweeps. A share refusal for a genuine removal repeats on every
+later dump until `MB_WITHDRAWAL_MAX_SHARE` is raised for one (see
+[when the sweep is refused](docs/graph-enrichment.md#when-the-sweep-is-refused)). On process shutdown, consumers are cancelled before database
 and broker teardown so new deliveries cannot be requeued in a hot loop. Records with a missing or
 empty `id` are rejected without requeue, and so are records no retry can repair: a body that is
 not JSON or not a JSON object, and a record Neo4j rejects with a client error. Transient Neo4j
@@ -152,6 +157,14 @@ Write batching and replays (all read once at startup):
 | `NEO4J_SERIALIZE_FLUSHES` | `false` | `true` lets only one batch per entity type commit at a time (see [media lock contention](docs/media-family-contention.md)); batches keep filling meanwhile |
 | `MB_REPLAY_GATE` | `true` | `false` turns off the payload-hash replay gate so every event rewrites its node and re-projects its relationships and media; see [replays](docs/graph-enrichment.md#replays-of-unchanged-data) |
 
+Withdrawal (validated at startup; see [when the sweep is refused](docs/graph-enrichment.md#when-the-sweep-is-refused)):
+
+| Variable | Default | Purpose |
+| --- | ---: | --- |
+| `MB_WITHDRAWAL` | `true` | `true` withdraws, at `extraction_complete`, the MusicBrainz data the completed dump no longer asserts. `log-only` runs every check and logs what the sweep would withdraw, or why it would be refused, and changes nothing. `false` skips the sweep. Any other value stops startup with a configuration error |
+| `MB_WITHDRAWAL_MAX_SHARE` | `0.05` | Largest share, from `0` to `1`, of a stream's nodes holding MusicBrainz data, or of its MusicBrainz artist relationships, one sweep may withdraw. A larger sweep is refused, logged at error and reported `unhealthy`; `1` turns the check off |
+| `MB_WITHDRAWAL_SHARE_FLOOR` | `100` | A sweep that withdraws at most this many nodes and this many relationships is never refused for its share, so a small graph can still lose a few entries. Integer of at least `0` |
+
 Other settings:
 
 | Variable | Default | Purpose |
@@ -201,10 +214,11 @@ metrics conventions (`source=musicbrainz`, `store=neo4j`):
 
 `outcome=skipped` is the common case here: a record whose Discogs id is null is
 deliberately left unenriched rather than treated as an error (see [Data flow](#data-flow)). A
-record that lacks the Discogs id key, or another key the enricher matches on, is a contract
-violation instead: it is dead-lettered, counted as `failed` with `error.type=ContractViolation`,
-and keeps health `unhealthy` and the stream's withdrawal sweep blocked, across restarts, until a
-newer dump completes clean (see [match keys](docs/graph-enrichment.md#match-keys)).
+record that lacks the Discogs id key, another key the enricher matches on, or a usable
+`dump_version`, is a contract violation instead: it is dead-lettered and counted as `failed` with
+`error.type=ContractViolation`. Every dead-lettered record, whatever the reason, keeps health
+`unhealthy` and the stream's withdrawal sweep blocked, across restarts, until a newer dump
+completes clean (see [every dead letter blocks the sweep](docs/graph-enrichment.md#every-dead-letter-blocks-the-sweep)).
 `groovemap.pipeline.batch.size` records the number of records each flush wrote, up to
 `NEO4J_BATCH_SIZE`; it is always `1` with `NEO4J_BATCH_MODE=false`. A batch that fails for a
 non-transient reason is recorded as one `failed` flush, and the one-record rewrites that follow

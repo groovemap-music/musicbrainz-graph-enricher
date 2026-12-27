@@ -85,6 +85,7 @@ event_schema = json.loads((catalog_dir / catalog_contract["event_schema"]).read_
 data_required = event_schema["$defs"]["data"]["required"]
 entities = catalog_contract["sources"]["musicbrainz"]["entities"]
 assert sorted(match_keys["record_keys"]) == sorted(entities) == sorted(match_keys["fixtures"])
+assert all("dump_version" in keys for keys in match_keys["record_keys"].values()), "every entity must require dump_version"
 for entity in entities:
     fixture_path = catalog_dir / match_keys["fixtures"][entity]
     fixture = json.loads(fixture_path.read_text())
@@ -95,6 +96,10 @@ for entity in entities:
     absent = missing_match_keys(entity, fixture)
     if absent:
         raise SystemExit(f"ERROR {fixture_path.relative_to(ROOT)} lacks match keys: {', '.join(absent)}")
+    # dump_version decides what the withdrawal sweep keeps, so it must be a dump version, not only present.
+    dump_version = fixture.get("dump_version")
+    if not isinstance(dump_version, str) or not re.fullmatch(match_keys["dump_version_pattern"], dump_version):
+        raise SystemExit(f"ERROR {fixture_path.relative_to(ROOT)} carries dump_version {dump_version!r}, not {match_keys['dump_version_pattern']}")
     assert digest(fixture_path) == catalog_source["match_keys"]["fixtures_sha256"][entity], f"{fixture_path}: not the recorded fixture"
 
 

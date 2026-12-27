@@ -23,6 +23,7 @@ from neo4j import AsyncDriver, AsyncGraphDatabase
 
 import brainzgraphinator.brainzgraphinator as service
 from tests.discogs_memberships import discogs_artist, discogs_write_artists
+from tests.integration import sent_records
 
 
 pytestmark = pytest.mark.integration
@@ -82,6 +83,9 @@ async def neo4j_driver() -> AsyncDriver:
     )
     await driver.verify_connectivity()
     await run(driver, "MATCH (n) DETACH DELETE n")
+    sent_records.reset()
+    with patch.object(service, "graph", driver):
+        await service.ensure_record_ledger()
     for label in ("Artist", "Label", "Master", "Release", "Medium"):
         await run(driver, f"CREATE CONSTRAINT {label.lower()}_id IF NOT EXISTS FOR (n:{label}) REQUIRE n.id IS UNIQUE")
     await run(driver, "CREATE CONSTRAINT family_name IF NOT EXISTS FOR (n:MediaFamily) REQUIRE n.name IS UNIQUE")
@@ -104,6 +108,7 @@ HANDLERS = {"artists": service.on_artist_message, "labels": service.on_label_mes
 
 async def deliver(driver: AsyncDriver, batched: bool, data_type: str, *bodies: dict[str, Any]) -> list[Any]:
     """Deliver the bodies together: one flush when batched, one transaction each otherwise."""
+    sent_records.record_sent(data_type, *bodies)
     with (
         patch.object(service, "shutdown_requested", False),
         patch.object(service, "graph", driver),
@@ -177,12 +182,12 @@ async def test_a_replay_of_the_same_dump_changes_nothing(neo4j_driver: AsyncDriv
 @pytest.mark.asyncio
 async def test_the_next_dump_decides_again_and_the_sweep_keeps_the_verdict(neo4j_driver: AsyncDriver, batched: bool) -> None:
     await deliver(neo4j_driver, batched, "artists", *at(OLD, PERSON, PROJECT))
-    await deliver(neo4j_driver, True, "artists", {"type": "extraction_complete", "version": OLD})
+    await deliver(neo4j_driver, True, "artists", sent_records.extraction_complete("artists", OLD))
     assert (await graph_state(neo4j_driver))["nodes"]["7"] == {"mb_ambiguous_mbids": ["mbid-PERSON", "mbid-PROJECT"], "mb_dump_version": OLD}
 
     # The project's link was fixed in MusicBrainz: the next dump has only the person on 7.
     await deliver(neo4j_driver, batched, "artists", *at(NEW, PERSON))
-    await deliver(neo4j_driver, True, "artists", {"type": "extraction_complete", "version": NEW})
+    await deliver(neo4j_driver, True, "artists", sent_records.extraction_complete("artists", NEW))
 
     state = await graph_state(neo4j_driver)
     assert state["nodes"]["7"]["mbid"] == "mbid-PERSON"
@@ -251,7 +256,8 @@ async def test_no_relation_is_written_to_an_ambiguous_node_in_any_order(
     # is still ambiguous for the older dump: its relation is written all the same.
     for record in at(NEWER, TEACHER, X):
         await deliver(neo4j_driver, batched, "artists", record)
-    await deliver(neo4j_driver, True, "artists", {"type": "extraction_complete", "version": NEWER})
+    await deliver(neo4j_driver, True, "artists", sent_records.extraction_complete("artists", NEWER))
+    assert service._withdrawal_blocks_snapshot() == {}
 
     state = await graph_state(neo4j_driver)
     assert state["nodes"]["7"]["mbid"] == "mbid-X"
@@ -271,6 +277,43 @@ async def test_an_edge_an_earlier_dump_wrote_goes_when_its_endpoint_becomes_ambi
     # The teacher's unchanged record, later in the same dump, does not bring it back.
     await deliver(neo4j_driver, batched, "artists", *at(NEW, TEACHER))
     assert (await graph_state(neo4j_driver))["edges"] == {}
+
+
+EIGHT = {"id": "mbid-EIGHT", "discogs_artist_id": "8", "type": "Group", "relations": []}
+
+
+@pytest.mark.asyncio
+async def test_a_dump_that_retracts_an_edge_for_ambiguity_still_sweeps_and_the_next_one_restores_it(neo4j_driver: AsyncDriver, batched: bool) -> None:
+    # Where the ambiguity retraction meets the withdrawal sweep: the dump that makes 7 ambiguous
+    # retracts the teacher's edge, skips it when the teacher's record arrives, and still counts every
+    # record it was sent as applied, so its sweep runs (8, dropped from that dump, is withdrawn)
+    # without bringing the edge back or touching 7's verdict. The next dump links 7 and the edge.
+    await deliver(neo4j_driver, batched, "artists", *at(OLD, X, TEACHER, EIGHT))
+    await deliver(neo4j_driver, True, "artists", sent_records.extraction_complete("artists", OLD))
+    assert service._withdrawal_blocks_snapshot() == {}
+    assert set((await graph_state(neo4j_driver))["edges"]) == {("9", "TAUGHT", "7")}
+
+    skipped = service.enrichment_stats["relationships_skipped_ambiguous"]
+    await deliver(neo4j_driver, batched, "artists", *at(NEW, X, Y))
+    await deliver(neo4j_driver, batched, "artists", *at(NEW, TEACHER))
+    assert service.enrichment_stats["relationships_skipped_ambiguous"] > skipped
+    await deliver(neo4j_driver, True, "artists", sent_records.extraction_complete("artists", NEW))
+
+    assert service._withdrawal_blocks_snapshot() == {}
+    state = await graph_state(neo4j_driver)
+    assert state["edges"] == {}
+    assert state["nodes"]["7"] == {"mb_ambiguous_mbids": ["mbid-X", "mbid-Y"], "mb_dump_version": NEW}
+    assert (state["nodes"]["9"]["mbid"], state["nodes"]["9"]["mb_dump_version"]) == ("mbid-C", NEW)
+    assert state["nodes"]["8"] == {}
+
+    await deliver(neo4j_driver, batched, "artists", *at(NEWER, X, TEACHER))
+    await deliver(neo4j_driver, True, "artists", sent_records.extraction_complete("artists", NEWER))
+
+    assert service._withdrawal_blocks_snapshot() == {}
+    state = await graph_state(neo4j_driver)
+    assert state["nodes"]["7"]["mbid"] == "mbid-X"
+    assert "mb_ambiguous_mbids" not in state["nodes"]["7"]
+    assert state["edges"] == {("9", "TAUGHT", "7"): {"source": "musicbrainz", "mb_created": True, "mb_dump_version": NEWER, "mb_owners": ["9"]}}
 
 
 @pytest.mark.asyncio

@@ -23,6 +23,8 @@ from brainzgraphinator import _projections
 
 pytestmark = pytest.mark.integration
 
+DUMP_VERSION = "20261201"  # every record carries a usable dump version (F2)
+
 
 class Delivery:
     def __init__(self, body: dict[str, Any]) -> None:
@@ -71,12 +73,14 @@ def batched(request: pytest.FixtureRequest) -> bool:
 def messages(**overrides: Any) -> list[tuple[Any, Delivery]]:
     artist = {
         "id": "mb-a1",
+        "dump_version": DUMP_VERSION,
         "discogs_artist_id": "a1",
         "type": "Group",
         "relations": [{"type": "member of band", "target_type": "artist", "target_discogs_artist_id": "a2", "direction": "forward"}],
     }
     release = {
         "id": "mb-r1",
+        "dump_version": DUMP_VERSION,
         "discogs_release_id": "r1",
         "barcode": "123",
         "media": {"items": [{"medium": "cd", "family": "optical", "qty": 1}]},
@@ -85,10 +89,10 @@ def messages(**overrides: Any) -> list[tuple[Any, Delivery]]:
     release.update(overrides.get("release", {}))
     return [
         (service.on_artist_message, Delivery(artist)),
-        (service.on_label_message, Delivery({"id": "mb-l1", "discogs_label_id": "l1", "label_code": 7})),
-        (service.on_release_group_message, Delivery({"id": "mb-m1", "discogs_master_id": "m1"})),
+        (service.on_label_message, Delivery({"id": "mb-l1", "dump_version": DUMP_VERSION, "discogs_label_id": "l1", "label_code": 7})),
+        (service.on_release_group_message, Delivery({"id": "mb-m1", "dump_version": DUMP_VERSION, "discogs_master_id": "m1"})),
         (service.on_release_message, Delivery(release)),
-        (service.on_artist_message, Delivery({"id": "mb-x", "discogs_artist_id": "unmatched", "relations": []})),
+        (service.on_artist_message, Delivery({"id": "mb-x", "dump_version": DUMP_VERSION, "discogs_artist_id": "unmatched", "relations": []})),
     ]
 
 
@@ -179,8 +183,8 @@ async def batch(driver: AsyncDriver, function: Any, records: list[dict[str, Any]
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stored_is_last", [True, False])
 async def test_duplicate_records_in_one_batch_leave_the_last_one(neo4j_driver: AsyncDriver, stored_is_last: bool) -> None:
-    older = {"id": "mb-a1", "discogs_artist_id": "a1", "type": "Group"}
-    newer = {"id": "mb-a1", "discogs_artist_id": "a1", "type": "Person"}
+    older = {"id": "mb-a1", "dump_version": DUMP_VERSION, "discogs_artist_id": "a1", "type": "Group"}
+    newer = {"id": "mb-a1", "dump_version": DUMP_VERSION, "discogs_artist_id": "a1", "type": "Person"}
     # Seed the node with the digest of whichever record will NOT be applied last, so one of the
     # two rows is an "unchanged replay" and the other is not: the order-sensitive case.
     seeded, delivered = ([newer], [older, newer]) if stored_is_last else ([older], [newer, older])
@@ -197,7 +201,12 @@ async def test_duplicate_records_in_one_batch_leave_the_last_one(neo4j_driver: A
 @pytest.mark.asyncio
 async def test_duplicate_releases_in_one_batch_keep_only_the_last_media(neo4j_driver: AsyncDriver) -> None:
     def release(medium: str) -> dict[str, Any]:
-        return {"id": "mb-r1", "discogs_release_id": "r1", "media": {"items": [{"medium": medium, "family": "optical", "qty": 1}]}}
+        return {
+            "id": "mb-r1",
+            "dump_version": DUMP_VERSION,
+            "discogs_release_id": "r1",
+            "media": {"items": [{"medium": medium, "family": "optical", "qty": 1}]},
+        }
 
     assert await batch(neo4j_driver, _projections.enrich_releases_batch, [release("cd"), release("dvd")]) == [_projections.Match.ENRICHED] * 2
 
@@ -210,6 +219,7 @@ async def test_duplicate_releases_in_one_batch_keep_only_the_last_media(neo4j_dr
 async def test_relation_to_a_missing_target_is_retried_until_it_resolves(neo4j_driver: AsyncDriver, batched: bool) -> None:
     artist = {
         "id": "mb-a1",
+        "dump_version": DUMP_VERSION,
         "discogs_artist_id": "a1",
         "relations": [{"type": "teacher", "target_type": "artist", "target_discogs_artist_id": "late", "direction": "forward"}],
     }
@@ -241,7 +251,12 @@ async def test_an_unresolved_target_does_not_keep_the_relations_gate_open(neo4j_
     unresolved = {"type": "teacher", "target_type": "artist", "target_discogs_artist_id": None, "direction": "forward"}
 
     def work(*relations: dict[str, Any]) -> list[tuple[Any, Delivery]]:
-        return [(service.on_artist_message, Delivery({"id": "mb-a1", "discogs_artist_id": "a1", "relations": list(relations)}))]
+        return [
+            (
+                service.on_artist_message,
+                Delivery({"id": "mb-a1", "dump_version": DUMP_VERSION, "discogs_artist_id": "a1", "relations": list(relations)}),
+            )
+        ]
 
     async def stored() -> Any:
         rows = await run(neo4j_driver, "MATCH (a:Artist {id: 'a1'}) RETURN a.mb_relations_hash AS h")
@@ -272,7 +287,11 @@ async def test_an_unresolved_target_does_not_keep_the_relations_gate_open(neo4j_
 @pytest.mark.asyncio
 async def test_all_unresolved_targets_close_the_gate_with_nothing_to_write(neo4j_driver: AsyncDriver) -> None:
     unresolved = {"type": "teacher", "target_type": "artist", "target_discogs_artist_id": None, "direction": "forward"}
-    await deliver(neo4j_driver, True, [(service.on_artist_message, Delivery({"id": "mb-a1", "discogs_artist_id": "a1", "relations": [unresolved]}))])
+    await deliver(
+        neo4j_driver,
+        True,
+        [(service.on_artist_message, Delivery({"id": "mb-a1", "dump_version": DUMP_VERSION, "discogs_artist_id": "a1", "relations": [unresolved]}))],
+    )
     assert (await run(neo4j_driver, "MATCH (a:Artist {id: 'a1'}) RETURN a.mb_relations_hash AS h"))[0]["h"] is not None
     assert await run(neo4j_driver, "MATCH (:Artist {id: 'a1'})-[e]->() RETURN count(e) AS n") == [{"n": 0}]
 

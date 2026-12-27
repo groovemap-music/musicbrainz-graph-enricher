@@ -38,6 +38,7 @@ from neo4j import AsyncDriver, AsyncGraphDatabase
 import brainzgraphinator.brainzgraphinator as service
 from brainzgraphinator._projections import MB_RELATIONSHIP_MAP
 from tests.discogs_memberships import discogs_artist, discogs_write_artists
+from tests.integration import sent_records
 
 
 pytestmark = pytest.mark.integration
@@ -86,6 +87,9 @@ async def neo4j_driver() -> AsyncDriver:
     )
     await driver.verify_connectivity()
     await run(driver, "MATCH (n) DETACH DELETE n")
+    sent_records.reset()
+    with patch.object(service, "graph", driver):
+        await service.ensure_record_ledger()
     for label in ("Artist", "Label", "Master", "Release", "Medium"):
         await run(driver, f"CREATE CONSTRAINT {label.lower()}_id IF NOT EXISTS FOR (n:{label}) REQUIRE n.id IS UNIQUE")
     await run(driver, "CREATE CONSTRAINT family_name IF NOT EXISTS FOR (n:MediaFamily) REQUIRE n.name IS UNIQUE")
@@ -104,6 +108,7 @@ def batched(request: pytest.FixtureRequest) -> bool:
 
 async def deliver(driver: AsyncDriver, batched: bool, data_type: str, *bodies: dict[str, Any]) -> list[Any]:
     """Deliver the bodies together: one flush when batched, one transaction each, in order, otherwise."""
+    sent_records.record_sent(data_type, *bodies)
     with (
         patch.object(service, "shutdown_requested", False),
         patch.object(service, "graph", driver),
@@ -120,7 +125,7 @@ async def deliver(driver: AsyncDriver, batched: bool, data_type: str, *bodies: d
 
 
 async def complete(driver: AsyncDriver, data_type: str, version: str) -> None:
-    await deliver(driver, True, data_type, {"type": "extraction_complete", "version": version})
+    await deliver(driver, True, data_type, sent_records.extraction_complete(data_type, version))
 
 
 async def snapshot(driver: AsyncDriver) -> dict[str, Any]:

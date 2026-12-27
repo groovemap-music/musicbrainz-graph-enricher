@@ -23,6 +23,14 @@ therefore requires, before it writes anything:
 | `release-groups` | `discogs_master_id` |
 | `releases` | `discogs_release_id` |
 
+Every stream's records also carry `dump_version`, which may not be null: it must be shaped
+`YYYYMMDD` or `YYYYMMDD-HHMMSS` (see [dump versions and withdrawal](#dump-versions-and-withdrawal)).
+A record's `dump_version` stamps what it asserts, and its dump's sweep withdraws what was not
+stamped, so a record with no usable version would be acknowledged, write nothing, and then lose
+its node's MusicBrainz data when the dump completes. Absent, null or unshaped, it is a contract
+violation like a missing key, reported as `dump_version (not YYYYMMDD or YYYYMMDD-HHMMSS)` when it
+is present but unusable.
+
 A record that lacks one is rejected with `nack(requeue=False)`, so it lands in its stream's
 dead-letter queue on the first delivery, with the error log "Dead-lettering record missing
 catalog-event match keys" naming the missing keys. It counts as `failed` in
@@ -31,46 +39,79 @@ catalog-event match keys" naming the missing keys. It counts as `failed` in
 `enrichment_stats.contract_violations` and per stream in `contract_violations` (both since the
 process started).
 
-Each violation is also persisted, before the delivery is rejected, on a
-`(:MusicBrainzEnricherState {stream})` node in the same Neo4j database: the record's dump version
-when it carries one, or a flag when it does not. The service writes it once per stream and dump.
-If the write fails, the delivery is retried and the violation stays pending in memory; the
-stream's next `extraction_complete` writes it first, and is itself retried if it cannot. While the
-node is `blocked`:
+### Every dead letter blocks the sweep
 
-- the health payload lists the stream in `contract_violation_types` and reports `unhealthy`. The
-  service reads the nodes at startup, so a restart, including one an orchestrator makes because
-  of this status, does not clear it;
-- an `extraction_complete` whose dump dead-lettered a record skips the
-  [withdrawal sweep](#dump-versions-and-withdrawal) and logs "Skipping the withdrawal sweep" at
-  error level. A dead-lettered record never stamped its node with the dump, so the sweep would
-  withdraw data the dump still has: under a field rename, every node of the stream. The skipped
-  dump is recorded as `blocked_version`.
+A contract violation is one way a record ends in the dead-letter queue. Every other way blocks the
+stream's [withdrawal sweep](#dump-versions-and-withdrawal) the same way, because a dead-lettered
+record never stamped its node with the dump and the sweep would withdraw data the dump still has:
 
-A violation belongs to its record's dump version. A record without one (the pinned producer does
-not stamp `dump_version` yet) belongs to the stream's next `extraction_complete`, which on the
-stream's queue follows the dump's records. The node also records the newest signal decided
+| Dead letter | `error.type` | Dump it is attributed to |
+| --- | --- | --- |
+| A missing match key or unusable `dump_version` | `ContractViolation` | the record's, if usable |
+| A missing or empty `id` | `ValidationError` | the record's |
+| A value Neo4j rejects (a client error no retry can fix, such as an object where Neo4j wants a string) | the driver's, for example `CypherTypeError` | the record's |
+| A body that is not JSON, or not a JSON object | `JSONDecodeError`, `InvalidMessageError` | none: the stream is known from the queue |
+| A requeue past the runtime's budget (500 paced requeues, about 8 hours) | the last failure's | the record's |
+
+A shape change upstream (a string that becomes an object) therefore dead-letters every record of
+the stream and blocks the sweep, instead of letting it withdraw every node. Each dead letter is
+counted in `enrichment_stats.records_dead_lettered` and per stream in `dead_lettered`.
+
+Each one is persisted, before the delivery is rejected, on a `(:MusicBrainzEnricherState {stream})`
+node in the same Neo4j database: the record's dump version when it carries one, or a flag when it
+does not. The service writes it once per stream and dump. If the write fails, the delivery is
+requeued instead of rejected and the violation stays pending in memory; the stream's next
+`extraction_complete` writes it first, and is itself retried if it cannot. A record whose requeues
+are used up is dead-lettered even if the write fails (Neo4j may be the reason it failed); its
+dump's record count then still misses it, so the sweep is refused anyway (see
+[when the sweep is refused](#when-the-sweep-is-refused)). While the node is `blocked`:
+
+- the health payload lists the stream in `contract_violation_types` and in `withdrawal_blocked`
+  (with the dump and the reason), and reports `unhealthy`. The service reads the nodes at startup,
+  so a restart, including one an orchestrator makes because of this status, does not clear it;
+- an `extraction_complete` whose dump dead-lettered a record skips the sweep and logs "Refusing
+  the withdrawal sweep" at error level with `reason=dead_lettered`. The skipped dump is recorded
+  as `blocked_version`.
+
+A dead letter belongs to its record's dump version. One without a usable version belongs to the
+stream's next `extraction_complete`, which on the stream's queue follows the dump's records. The node also records the newest signal decided
 (`gated_version`, `gate`): a redelivery of that signal repeats its decision, and an older signal
 arriving late sweeps nothing and changes nothing, so neither can close a newer dump's violation.
 
-The block lifts by itself when a newer dump of the stream completes without a violation: its
-`extraction_complete` sweeps as usual, then sets `blocked` to false unless a later dump's violation
-was recorded in the meantime, and health turns healthy. To lift it by hand, for example after the
-producer was fixed and the same dump was re-published, replay or discard the stream's dead-letter
-queue first, then run this and restart the service so health rereads it:
+The block lifts by itself when a newer dump of the stream completes without a dead letter and its
+sweep is not refused: its `extraction_complete` sweeps as usual, then sets `blocked` to false unless
+a later dump's violation was recorded in the meantime, and health turns healthy. To lift it by
+hand, for example after the producer was fixed and the same dump was re-published, replay or
+discard the stream's dead-letter queue first, then run this and restart the service so health
+rereads it:
 
 ```cypher
 MATCH (s:MusicBrainzEnricherState {stream: 'artists'})
-SET s.blocked = false, s.violation_versions = [], s.unversioned_violation = false
+SET s.blocked = false, s.blocked_reason = null, s.violation_versions = [], s.unversioned_violation = false
 ```
+
+Lifting by hand turns health healthy; it does not sweep. The refused dump's signal keeps its
+recorded decision, so a redelivered or re-published one is skipped again, and what that dump no
+longer has is withdrawn by the stream's next dump.
 
 The keys are declared in `contracts/catalog-events/v1/match-keys.json`, which
 `tests/test_match_keys.py` keeps equal to `brainzgraphinator/match_keys.py`. The full per-stream
 fixtures beside it, `contracts/catalog-events/v1/fixtures/musicbrainz-*.full.json`, are the payload
 shapes musicbrainz-ingestion's parser emits at the pinned producer commit (its `parse_mb_*_line`,
 `extract_entity_rels` and `enrich_relations`), and `just contract-check` fails when one of them
-lacks a match key. The producer's own fixtures in the promoted `contract.json` carry only a few
-display fields, so they cannot show a renamed match key.
+lacks a match key or carries a `dump_version` that does not match `dump_version_pattern`. The
+producer's own fixtures in the promoted `contract.json` carry only a few display fields, so they
+cannot show a renamed match key.
+
+**`dump_version` and the pinned producer contract.** The pinned producer commit (`source.json`'s
+`producer_commit`) predates `dump_version`: its event schema does not name it. The producer stamps
+it on every data message from v0.6.1 (commit `0fcace8`), and v0.6.1's schema declares it but does
+not require it, because messages published before it existed have none. The pin, the vendored
+schema and the generated binding stay as they are; this service requires the field on its own
+side, as a match key. The full fixtures carry it as `parse_mb_*_line` stamps it at v0.6.1, with a
+dump-shaped example value (`source.json` records this beside the fixture digests), so
+`just contract-check` fails if a re-promoted fixture drops it. Records queued by a producer older
+than v0.6.1 carry none and are dead-lettered.
 
 ## Node properties
 
@@ -323,13 +364,14 @@ still writes nothing.
 
 **Ordering.** A record from a dump older than the node's stamp writes nothing: not the node, its
 stamp, its relationships or its media. It is acknowledged and counted as `records_skipped_older`.
-A record with no usable version never replaces a stamped node; a node with no stamp takes any
-record. A dead letter replayed after a newer dump has loaded therefore cannot bring back what that
-dump dropped.
+A node with no stamp takes any record. A dead letter replayed after a newer dump has loaded
+therefore cannot bring back what that dump dropped. A record with no usable version never reaches
+the graph: it is a [contract violation](#match-keys).
 
 **Withdrawal.** When a stream's `extraction_complete` arrives, the service first waits for every
-delivery of that stream that arrived before it to settle, then withdraws what the dump no longer
-asserts:
+delivery of that stream that arrived before it to settle, and holds back the stream's records that
+arrive after it until it is decided. Then, unless the sweep is
+[refused](#when-the-sweep-is-refused), it withdraws what the dump no longer asserts:
 
 | Stale (stamp older than the dump) | What happens |
 | --- | --- |
@@ -340,7 +382,8 @@ asserts:
 
 So a MusicBrainz entity that is deleted, or whose Discogs link is removed or re-pointed, leaves no
 `mbid` behind on the old node, and a relation an editor removes is removed from the graph. A record
-requeued behind the signal is swept and then written back when it is redelivered.
+requeued behind the signal is not yet applied, so the signal is requeued behind it (see below); if
+the sweep still ran first, the redelivered record writes its node back.
 
 The sweep runs in chunks of 1000. Each chunk write-locks its candidates and re-reads their stamps
 before changing anything, so a concurrent write that stamps a candidate keeps it. A failure
@@ -348,11 +391,111 @@ requeues the signal and the sweep runs again; it is idempotent. A signal whose `
 dump version is acknowledged without a sweep. `entities_withdrawn` and `relationships_withdrawn`
 count what it removed.
 
+### When the sweep is refused
+
+The sweep removes whatever its dump did not stamp, so it runs only for a dump that was applied in
+full. It is refused when:
+
+| Reason (`reason`, `blocked_reason`) | When |
+| --- | --- |
+| `dead_lettered` | A record of the stream was rejected or dead-lettered since the last decided signal (see [every dead letter blocks the sweep](#every-dead-letter-blocks-the-sweep)). |
+| `no_record_count` | The signal's `record_counts` has no count for the stream. |
+| `record_count_shortfall` | This service applied fewer distinct records of the dump than `record_counts` says the producer sent: records purged from the queue, dead-lettered by the broker's own delivery limit, lost by a producer that failed part-way, or still requeued behind the signal. The signal is first requeued up to 3 times, so records requeued after a transient failure land before it is decided. |
+| `withdrawal_share` | The sweep would withdraw more than `MB_WITHDRAWAL_MAX_SHARE` (default `0.05`) of the stream's nodes holding MusicBrainz data, or of its MusicBrainz artist relationships, and more than `MB_WITHDRAWAL_SHARE_FLOOR` (default `100`) of them. Counted before anything is withdrawn. |
+
+A refused sweep withdraws nothing. It is logged at error level ("Refusing the withdrawal sweep",
+with `data_type`, `version`, `reason` and, past the dead-letter check, `expected`, `applied` and
+the counts the share check read), recorded on the stream's `(:MusicBrainzEnricherState)` node
+(`blocked`, `blocked_version`, `blocked_reason`, `gate: skip_refused`), and shown in health as
+`unhealthy` with the stream under `withdrawal_blocked`. The signal is acknowledged and the service
+keeps consuming. A redelivery of the same signal, or a re-published one for the same dump version,
+repeats the decision, also after a restart.
+
+How a refusal ends depends on its reason:
+
+- `dead_lettered`, `no_record_count` and `record_count_shortfall` end by themselves: the next dump
+  of the stream that is applied in full, with a count for the stream, sweeps (withdrawing what the
+  refused dump would have, too) and lifts the block, as a clean dump lifts a dead letter's.
+- `withdrawal_share` does **not** end by itself when the removal is genuine. Every node the
+  refused dump did not stamp keeps its older stamp, so the next dump finds at least the same stale
+  share and is refused again, dump after dump, while stale data stays. It ends by itself only if
+  the next dump has those records again, that is, if the refusal caught a dump that was missing
+  them. To end it:
+  1. Check what would go. The refusal's log line carries `nodes` and `nodes_held` (and
+     `relationships`, `relationships_held`); this lists the nodes, for the version in the log line:
+
+     ```cypher
+     MATCH (n:Artist) WHERE n.mbid IS NOT NULL AND n.mb_dump_version < '20261201'
+     RETURN n.id, n.mbid, n.mb_dump_version LIMIT 100
+     ```
+
+     (`Label`, `Master` or `Release` for the other streams). To check the next dump the same way
+     before anything can be removed, run the service with `MB_WITHDRAWAL=log-only` while it
+     completes: it logs, at error level, the refusal it would make with the same counts, and
+     changes nothing. That dump is then not swept either.
+  2. If the removal is genuine, set `MB_WITHDRAWAL_MAX_SHARE` above the logged share
+     (`nodes / nodes_held`, and `relationships / relationships_held` for `artists`), with
+     `MB_WITHDRAWAL=true`, and restart before the next dump of the stream completes. That dump
+     sweeps, lifts the block, and health turns healthy. Then set the share back.
+
+**What "applied" counts.** Every delivery that applies a record (enriched, unmatched, ambiguous or
+older) marks it, in the same transaction as its write, on one node per record id under a label of
+its stream, `MusicBrainzEnricherArtistRecord`, `MusicBrainzEnricherLabelRecord`,
+`MusicBrainzEnricherReleaseGroupRecord` or `MusicBrainzEnricherReleaseRecord`, holding `id` and the
+newest dump that applied it as `version`, and nothing else. The count for a dump is the number of
+the stream's markers carrying its version, so it is exact across restarts, across redeliveries of a
+record whose acknowledgement was lost after its write committed, and across a resumed extraction
+that sends a file again. The service creates one uniqueness constraint per label at startup, if
+absent (`musicbrainz_enricher_artists_record_id`, `..._labels_record_id`,
+`..._release_groups_record_id`, `..._releases_record_id`); the labels are this service's own
+bookkeeping, not catalog schema. A record applied again by the next dump updates its marker, and
+after each sweep the service deletes the stream's markers from older dumps (records the dump no
+longer has), so the ledger holds about one node per record of the latest dump. A dump whose first
+records were applied by a release without the ledger counts short, so it is refused, and the next
+dump sweeps.
+
+**Ledger cost.** The producer sends every entity of the dump, matched or not, so the ledger has a
+node per MusicBrainz artist, label, release group and release: roughly ten million or more. It is
+kept small for that: the stream is the label rather than a property, and there is no index on
+`version`, so counting and pruning scan the stream's label once per dump. Measured on 2026-12-27
+against a throwaway `neo4j:2026-community` (2026.07.1, 1 GB heap, 1 GB page cache, Docker on a
+6-CPU Mac), with 200,000 artist records through the batched handler (prefetch 200, half matched
+with one membership each, half unmatched), each run on a freshly seeded graph:
+
+| | Without the ledger | With the ledger |
+| --- | ---: | ---: |
+| Records per second, two runs each | 5,579 and 5,129 | 4,935 and 4,776 |
+| Mean | 5,354 | 4,856 (9% fewer) |
+
+| Store, per million markers (after a checkpoint, constraint included) | Total | Of which the constraint's index |
+| --- | ---: | ---: |
+| First million | 250 bytes per marker (239 MiB) | 135 bytes |
+| Second million | 183 bytes per marker (175 MiB) | 101 bytes |
+
+A full dump of 10 million records therefore needs about 2.2 to 2.5 GB of store for the ledger, and
+12 million about 2.6 to 3.0 GB, the upper figures assuming every million costs as much as the first.
+Counting 2 million markers took 0.7 s and deleting 2 million stale ones 10 s, so the count and
+prune at a dump's end take seconds. Writing the markers also adds about 260 MB of transaction log
+per million new markers, which Neo4j rotates and prunes under its own retention policy
+(`db.tx_log.rotation.retention_policy`); markers updated by the next dump add less. For comparison,
+the first shape of the ledger (a `stream:id` key plus `stream` and `id` properties and a
+`(stream, version)` index) measured 486 bytes per marker, 4.9 GB for 10 million, and 15% fewer
+records per second.
+
+**Turning it off.** `MB_WITHDRAWAL` (default `true`) selects the mode. `false` skips every sweep
+with a warning: nothing is withdrawn, and stale MusicBrainz data stays until it is turned back on.
+`log-only` runs every check and logs, at warning level, what the sweep would withdraw, or, at
+error level, why it would be refused; it changes nothing in the graph or the state nodes, so health
+does not report a refusal it only logged. Dead letters are recorded in every mode.
+
 **Data written before stamping.** A node or edge with no stamp predates this behaviour. It is
 withdrawn only once a node of the same stream carries a stamp older than the completed dump, which
 proves an earlier dump was already stamped throughout, so every current record of this one stamped
 its data. Without that proof, the first sweep after a deploy in the middle of a dump would withdraw
-everything the dump enriched before the deploy.
+everything the dump enriched before the deploy. After an upgrade from a release that wrote no
+stamps, the first dump therefore withdraws nothing unstamped and the second can. A record
+dead-lettered in the first stamped dump keeps its old, unstamped data through the second: the
+second dump either applies it (and stamps it) or dead-letters it again (and its sweep is refused).
 
 **Known limit.** The Discogs enricher merges `MEMBER_OF` without matching on provenance, so when
 MusicBrainz created a membership first, Discogs reuses that edge instead of writing its own, and
@@ -423,9 +566,16 @@ The health response exposes `entities_enriched`, `entities_skipped_no_discogs_ma
 `relationships_skipped_missing_side`, `relationships_skipped_self_reference`,
 `relationships_skipped_ambiguous`,
 `replays_skipped_unchanged`, `records_skipped_older`, `entities_withdrawn`,
-`relationships_withdrawn`, and `contract_violations` (records dead-lettered for a missing
-[match key](#match-keys); the per-stream counts are the payload's top-level `contract_violations`).
+`relationships_withdrawn`, `contract_violations` (records dead-lettered for a missing
+[match key](#match-keys); the per-stream counts are the payload's top-level `contract_violations`),
+and `records_dead_lettered` (records dead-lettered for any reason, each blocking its stream's
+sweep; the per-stream counts are the payload's top-level dead-letter map).
 The service merges counters into health state after a successful Neo4j transaction and before
 acknowledging the delivery. If that acknowledgement fails, the generic error path may requeue an
 already committed delivery and a later retry may increment its counters again. These values are
 operational telemetry, not exactly-once accounting.
+
+Beside the counters, the payload's `dead_lettered` holds the per-stream dead-letter counts,
+`withdrawal_blocked` maps each blocked stream to `{"version": ..., "reason": ...}` (see
+[when the sweep is refused](#when-the-sweep-is-refused)), and `withdrawal_mode` is the
+`MB_WITHDRAWAL` setting.

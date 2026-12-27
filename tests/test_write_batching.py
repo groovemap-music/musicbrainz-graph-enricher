@@ -18,6 +18,8 @@ from tests.neo4j_doubles import execute_write_with, neo4j_driver, neo4j_session
 
 pytestmark = pytest.mark.asyncio
 
+V = "20261201"
+
 
 class Rows:
     """An awaitable-iterable query result, like neo4j.AsyncResult."""
@@ -76,13 +78,16 @@ async def test_concurrent_deliveries_share_one_unwind_transaction() -> None:
     tx = AsyncMock()
     tx.run.return_value = Rows([{"idx": 0, "changed": True}, {"idx": 1, "changed": True}])
     graph = graph_with(tx)
-    deliveries = [Delivery({"id": f"mb{i}", "discogs_label_id": str(i)}) for i in (1, 2, 3)]
+    deliveries = [Delivery({"id": f"mb{i}", "discogs_label_id": str(i), "dump_version": V}) for i in (1, 2, 3)]
 
     with patch.object(service, "graph", graph):
         results = await asyncio.gather(*(service.on_label_message(d) for d in deliveries))
 
     assert graph.session.return_value.execute_write.await_count == 1
-    assert tx.run.await_count == 1
+    # The UNWIND, then the applied-record ledger for the same three records, in the same transaction.
+    assert tx.run.await_count == 2
+    assert tx.run.await_args_list[1].args[0] == _projections.mark_applied_query("labels")
+    assert tx.run.await_args_list[1].kwargs["rows"] == [{"id": f"mb{i}", "version": V} for i in (1, 2, 3)]
     assert [r.outcome for r in results] == ["processed", "processed", "skipped"]
     assert all(r.settlement is Settlement.ACK for r in results)
     assert [d.settlements for d in deliveries] == [[("ack", None)]] * 3
@@ -93,7 +98,7 @@ async def test_full_batch_flushes_without_waiting_for_linger(monkeypatch: pytest
     monkeypatch.setattr(service, "BATCH_LINGER", 60.0)
     tx = AsyncMock()
     tx.run.return_value = Rows([{"idx": 0, "changed": True}, {"idx": 1, "changed": True}])
-    deliveries = [Delivery({"id": f"mb{i}", "discogs_label_id": str(i)}) for i in (1, 2)]
+    deliveries = [Delivery({"id": f"mb{i}", "discogs_label_id": str(i), "dump_version": V}) for i in (1, 2)]
 
     with patch.object(service, "graph", graph_with(tx)):
         results = await asyncio.wait_for(asyncio.gather(*(service.on_label_message(d) for d in deliveries)), 5)
@@ -104,7 +109,7 @@ async def test_full_batch_flushes_without_waiting_for_linger(monkeypatch: pytest
 async def test_transient_outage_fails_every_member_without_replay() -> None:
     session = neo4j_session()
     session.execute_write.side_effect = ServiceUnavailable("down")
-    deliveries = [Delivery({"id": f"mb{i}", "discogs_label_id": str(i)}) for i in (1, 2, 3)]
+    deliveries = [Delivery({"id": f"mb{i}", "discogs_label_id": str(i), "dump_version": V}) for i in (1, 2, 3)]
 
     with (
         patch.object(service, "graph", neo4j_driver(session=session)),
@@ -119,7 +124,9 @@ async def test_transient_outage_fails_every_member_without_replay() -> None:
 async def test_poison_record_is_replayed_alone() -> None:
     calls: list[list[dict[str, Any]]] = []
 
-    async def run(_query: str, **parameters: Any) -> Rows:
+    async def run(query: str, **parameters: Any) -> Rows:
+        if query == _projections.mark_applied_query("labels") or _projections.CONTRACT_STATE_LABEL in query:
+            return Rows([])
         # The batch statement takes `rows`; the per-record replay statement takes `discogs_id`.
         if "rows" in parameters:
             calls.append(parameters["rows"])
@@ -131,7 +138,7 @@ async def test_poison_record_is_replayed_alone() -> None:
 
     tx = AsyncMock()
     tx.run.side_effect = run
-    deliveries = [Delivery({"id": f"mb{i}", "discogs_label_id": str(i)}) for i in (1, 2, 3)]
+    deliveries = [Delivery({"id": f"mb{i}", "discogs_label_id": str(i), "dump_version": V}) for i in (1, 2, 3)]
 
     with patch.object(service, "graph", graph_with(tx)):
         results = await asyncio.gather(*(service.on_label_message(d) for d in deliveries))
@@ -152,7 +159,9 @@ async def test_a_record_neo4j_rejects_is_dead_lettered_once_and_its_neighbours_s
     def rejected() -> Neo4jError:
         return Neo4jError._hydrate_neo4j(code="Neo.ClientError.Statement.TypeError", message="Property values can only be of primitive types")
 
-    async def run(_query: str, **parameters: Any) -> Rows:
+    async def run(query: str, **parameters: Any) -> Rows:
+        if query == _projections.mark_applied_query("labels") or _projections.CONTRACT_STATE_LABEL in query:
+            return Rows([])
         if "rows" in parameters:
             calls.append(parameters["rows"])
             raise rejected()
@@ -164,7 +173,7 @@ async def test_a_record_neo4j_rejects_is_dead_lettered_once_and_its_neighbours_s
 
     tx = AsyncMock()
     tx.run.side_effect = run
-    deliveries = [Delivery({"id": f"mb{i}", "discogs_label_id": str(i)}) for i in (1, 2, 3)]
+    deliveries = [Delivery({"id": f"mb{i}", "discogs_label_id": str(i), "dump_version": V}) for i in (1, 2, 3)]
     wait = AsyncMock()
 
     with patch.object(service, "graph", graph_with(tx)), patch.object(service.outage_backoff, "wait", wait):
@@ -235,7 +244,7 @@ async def test_single_mode_still_writes_one_transaction_per_message(monkeypatch:
     tx = AsyncMock()
     tx.run.return_value = Rows([{"matched_id": "1"}])
     session.execute_write.side_effect = execute_write_with(tx)
-    deliveries = [Delivery({"id": f"mb{i}", "discogs_label_id": str(i)}) for i in (1, 2)]
+    deliveries = [Delivery({"id": f"mb{i}", "discogs_label_id": str(i), "dump_version": V}) for i in (1, 2)]
 
     with patch.object(service, "graph", neo4j_driver(session=session)):
         await asyncio.gather(*(service.on_label_message(d) for d in deliveries))
@@ -265,7 +274,7 @@ async def test_serialize_flushes_limits_commits_in_flight(monkeypatch: pytest.Mo
 
     session = neo4j_session()
     session.execute_write.side_effect = execute
-    deliveries = [Delivery({"id": f"mb{i}", "discogs_label_id": str(i)}) for i in range(5)]
+    deliveries = [Delivery({"id": f"mb{i}", "discogs_label_id": str(i), "dump_version": V}) for i in range(5)]
 
     with patch.object(service, "graph", neo4j_driver(session=session)):
         results = await asyncio.gather(*(service.on_label_message(d) for d in deliveries))

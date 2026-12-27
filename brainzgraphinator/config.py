@@ -48,6 +48,7 @@ class Setting:
     minimum: float = 0
     maximum: float | None = None
     required: bool = False
+    choices: tuple[str, ...] = ()
 
 
 # Settings validated at startup. Order is the order ``--help`` prints them in.
@@ -64,6 +65,30 @@ SETTINGS: tuple[Setting, ...] = (
     Setting("IDLE_LOG_INTERVAL", "Seconds between idle status log lines", "300", "idle_log_interval", int, 1),
     Setting("NEO4J_BATCH_SIZE", "Most records in one Neo4j transaction", "100", "batch_size", int, 1),
     Setting("NEO4J_BATCH_LINGER", "Seconds a batch waits for another record before flushing", "0.05", "batch_linger", float, 0),
+    Setting(
+        "MB_WITHDRAWAL",
+        "true withdraws what a completed dump no longer asserts; log-only logs what it would withdraw and changes nothing; false skips it",
+        "true",
+        "withdrawal",
+        choices=("true", "log-only", "false"),
+    ),
+    Setting(
+        "MB_WITHDRAWAL_MAX_SHARE",
+        "Largest share of a stream's MusicBrainz nodes, or of its relationships, one sweep may withdraw; a larger sweep is refused",
+        "0.05",
+        "withdrawal_max_share",
+        float,
+        0,
+        1,
+    ),
+    Setting(
+        "MB_WITHDRAWAL_SHARE_FLOOR",
+        "A sweep withdrawing at most this many nodes and this many relationships is never refused for its share",
+        "100",
+        "withdrawal_share_floor",
+        int,
+        0,
+    ),
 )
 
 # Settings read where they are used, not validated here. Listed so ``--help`` shows every one.
@@ -84,7 +109,9 @@ OTHER_SETTINGS: tuple[Setting, ...] = (
 
 
 def _describe(setting: Setting) -> str:
-    """Return the expected form of a numeric setting, e.g. ``an integer between 1 and 65535``."""
+    """Return the expected form of a setting, e.g. ``an integer between 1 and 65535``."""
+    if setting.choices:
+        return "one of " + ", ".join(setting.choices)
     form = "an integer" if setting.kind is int else "a number"
     if setting.maximum is not None:
         return f"{form} between {setting.minimum:g} and {setting.maximum:g}"
@@ -96,7 +123,7 @@ def settings_help() -> str:
     lines = ["Environment settings:", ""]
     for setting in (*SETTINGS, *OTHER_SETTINGS):
         detail = "required" if setting.required else f"default {setting.default}"
-        if setting.kind is not None:
+        if setting.kind is not None or setting.choices:
             detail += f"; {_describe(setting)}"
         lines.append(f"  {setting.name}")
         lines.append(f"      {setting.meaning} ({detail})")
@@ -120,6 +147,9 @@ class BrainzgraphinatorConfig:
     idle_log_interval: int = 300
     batch_size: int = 100
     batch_linger: float = 0.05
+    withdrawal: str = "true"
+    withdrawal_max_share: float = 0.05
+    withdrawal_share_floor: int = 100
 
     @classmethod
     def from_env(cls) -> BrainzgraphinatorConfig:
@@ -145,6 +175,12 @@ class BrainzgraphinatorConfig:
         for setting in SETTINGS:
             if setting.kind is not None and setting.field_name is not None:
                 numbers[setting.field_name] = _number(setting, getenv(setting.name, setting.default or ""), problems)
+            elif setting.choices and setting.field_name is not None:
+                raw = getenv(setting.name, setting.default or "")
+                choice = raw.strip().lower()
+                if choice not in setting.choices:
+                    problems.append(f"Invalid {setting.name} {raw!r}: expected {_describe(setting)}")
+                numbers[setting.field_name] = choice
         if problems:
             raise ConfigError(problems)
         return cls(

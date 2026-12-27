@@ -46,15 +46,27 @@ class StrictDelivery:
 
 
 def _writing_driver(result: object | BaseException = True) -> MagicMock:
+    """A driver whose record writes succeed, or raise `result`; withdrawal-state writes always succeed.
+
+    A record Neo4j rejects still leaves the database able to record that its stream dead-lettered it.
+    """
     driver = MagicMock()
     session = AsyncMock()
     driver.session.return_value.__aenter__ = AsyncMock(return_value=session)
     driver.session.return_value.__aexit__ = AsyncMock(return_value=False)
 
     async def execute_write(function: Any) -> Any:
+        transaction = neo4j_transaction()
         if isinstance(result, BaseException):
-            raise result
-        return await function(neo4j_transaction())
+            succeed = transaction.run.return_value
+
+            async def run(query: str, **_parameters: Any) -> Any:
+                if service._projections.CONTRACT_STATE_LABEL in query:
+                    return succeed
+                raise result
+
+            transaction.run.side_effect = run
+        return await function(transaction)
 
     session.execute_write.side_effect = execute_write
     return driver
@@ -75,12 +87,15 @@ async def test_strict_delivery_ack(sample_artist_record: dict[str, Any]) -> None
 
 @pytest.mark.asyncio
 async def test_strict_delivery_rejects_missing_id() -> None:
-    delivery = StrictDelivery(dumps({"mbid": "missing-id"}))
-    with patch.object(service, "shutdown_requested", False):
+    delivery = StrictDelivery(dumps({"mbid": "missing-id", "dump_version": "20261201"}))
+    with patch.object(service, "shutdown_requested", False), patch.object(service, "graph", _writing_driver()):
         result = await service.on_artist_message(delivery)  # type: ignore[arg-type]
 
     assert result == DeliveryResult(Settlement.REJECT, "failed", "ValidationError")
     assert delivery.settlements == [("nack", False)]
+    # Recorded before the reject: the record never stamps its node, so its dump must not sweep.
+    assert service._violation_persisted == {("artists", "20261201")}
+    assert service.dead_lettered["artists"] == 1
 
 
 def server_error(code: str) -> Neo4jError:
@@ -132,7 +147,10 @@ async def test_an_unparseable_or_non_object_body_is_dead_lettered_on_first_deliv
     assert result == DeliveryResult(Settlement.REJECT, "deterministic", error_type)
     assert delivery.settlements == [("nack", False)]
     wait.assert_not_awaited()
-    graph.session.assert_not_called()
+    # The stream is known from the queue; the dump is not, so the next signal of the stream is blocked.
+    assert service._violation_persisted == {("artists", None)}
+    assert service.contract_blocked_streams == {"artists"}
+    assert service.dead_lettered["artists"] == 1
 
 
 @pytest.mark.parametrize(
@@ -157,6 +175,7 @@ async def test_a_value_neo4j_rejects_is_dead_lettered_on_first_delivery(sample_a
     assert result == DeliveryResult(Settlement.REJECT, "deterministic", error_type)
     assert delivery.settlements == [("nack", False)]
     wait.assert_not_awaited()
+    assert service._violation_persisted == {("artists", sample_artist_record["dump_version"])}
 
 
 @pytest.mark.parametrize(
@@ -219,6 +238,8 @@ async def test_a_delivery_that_keeps_failing_is_dead_lettered_at_the_requeue_bud
 
     assert delivery.settlements == [expected]
     assert result.outcome == ("failed" if expected[1] else "redelivery_exhausted")
+    # Only the requeue that is dead-lettered records the dead letter, and it does so first.
+    assert service._violation_persisted == (set() if expected[1] else {("artists", sample_artist_record["dump_version"])})
 
 
 def test_the_production_backoff_is_paced_enough_to_earn_the_requeue_budget() -> None:

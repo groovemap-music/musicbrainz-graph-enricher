@@ -98,6 +98,13 @@ def stats() -> dict[str, int]:
     return dict.fromkeys(service.enrichment_stats, 0)
 
 
+def completion(version: Any, **counts: int) -> dict[str, Any]:
+    """An extraction_complete whose record_counts match what the scripted graph applied (none, by default)."""
+    record_counts = dict.fromkeys(service.MUSICBRAINZ_DATA_TYPES, 0)
+    record_counts.update({key.replace("_", "-"): value for key, value in counts.items()})
+    return {"type": "extraction_complete", "version": version, "record_counts": record_counts}
+
+
 # ── Dump versions ────────────────────────────────────────────────────────
 
 
@@ -227,6 +234,8 @@ def sweep_rules(*, proven: bool, nodes: list[str], edges: list[str], node_type: 
         return answer
 
     return [
+        # The plan the share guard reads: nothing in the scripted graph holds much MusicBrainz data.
+        ("AS held, count(CASE WHEN", [{"held": 0, "stale": 0}]),
         ("WHERE n.mb_dump_version < $version RETURN n.id AS id LIMIT 1", [{"id": "old"}] if proven else []),
         (f"MATCH (n:{node_type}) WHERE", take(pending_nodes)),
         (f"UNWIND $ids AS id MATCH (n:{node_type} {{id: id}}) WHERE", lambda p: [{"id": item} for item in p["ids"]]),
@@ -244,7 +253,7 @@ async def deliver(handler: Any, body: dict[str, Any], tx: Any) -> Any:
 async def test_extraction_complete_withdraws_what_the_dump_no_longer_has() -> None:
     tx = ScriptedTx(sweep_rules(proven=False, nodes=["1"], edges=["MEMBER_OF-1-2"]))
 
-    result = await deliver(service.on_artist_message, {"type": "extraction_complete", "version": "20261201"}, tx)
+    result = await deliver(service.on_artist_message, completion("20261201"), tx)
 
     assert result.settlement is Settlement.ACK
     assert service.completed_files == {"artists"}
@@ -263,7 +272,7 @@ async def test_extraction_complete_withdraws_what_the_dump_no_longer_has() -> No
 async def test_unstamped_data_is_withdrawn_only_once_an_earlier_dump_was_stamped() -> None:
     tx = ScriptedTx(sweep_rules(proven=True, nodes=[], edges=[]))
 
-    await deliver(service.on_label_message, {"type": "extraction_complete", "version": "20261201"}, tx)
+    await deliver(service.on_label_message, completion("20261201"), tx)
 
     selects = tx.queries("WITH n LIMIT $limit")
     assert "n.mb_dump_version IS NULL" in selects[0]  # unstamped pass first
@@ -274,7 +283,7 @@ async def test_unstamped_data_is_withdrawn_only_once_an_earlier_dump_was_stamped
 async def test_releases_lose_their_media_with_their_enrichment() -> None:
     tx = ScriptedTx(sweep_rules(proven=False, nodes=["r1"], edges=[], node_type="Release"))
 
-    await deliver(service.on_release_message, {"type": "extraction_complete", "version": "20261201"}, tx)
+    await deliver(service.on_release_message, completion("20261201"), tx)
 
     summary = [parameters for query, parameters in tx.calls if query == _projections.RELEASE_MEDIA_SUMMARY_BATCH_CYPHER]
     assert summary == [
@@ -288,9 +297,9 @@ async def test_the_sweep_runs_in_chunks_until_one_comes_back_short(monkeypatch: 
     monkeypatch.setattr(_projections, "WITHDRAWAL_CHUNK", 2)
     tx = ScriptedTx(sweep_rules(proven=False, nodes=["1", "2", "3", "4", "5"], edges=[], node_type="Master"))
 
-    await deliver(service.on_release_group_message, {"type": "extraction_complete", "version": "20261201"}, tx)
+    await deliver(service.on_release_group_message, completion("20261201"), tx)
 
-    assert len(tx.queries("MATCH (n:Master) WHERE")) == 3
+    assert len(tx.queries("MATCH (n:Master) WHERE n.mb_dump_version < $version WITH n LIMIT $limit")) == 2  # 5, then 0
     assert service.enrichment_stats["entities_withdrawn"] >= 5
 
 
@@ -298,7 +307,7 @@ async def test_the_sweep_runs_in_chunks_until_one_comes_back_short(monkeypatch: 
 async def test_a_signal_without_a_dump_version_sweeps_nothing(version: Any) -> None:
     tx = ScriptedTx()
 
-    result = await deliver(service.on_artist_message, {"type": "extraction_complete", "version": version}, tx)
+    result = await deliver(service.on_artist_message, completion(version), tx)
 
     assert result.settlement is Settlement.ACK
     assert tx.calls == []
@@ -393,7 +402,7 @@ async def test_a_violation_survives_a_restart_and_blocks_the_sweep() -> None:
         assert await service.load_contract_state() == ["artists"]
     assert service._contract_violation_types() == ["artists"]  # health reads the persisted flag
 
-    result = await deliver(service.on_artist_message, {"type": "extraction_complete", "version": V1}, tx)
+    result = await deliver(service.on_artist_message, completion(V1), tx)
 
     assert result.settlement is Settlement.ACK
     assert not swept(tx)
@@ -407,10 +416,10 @@ async def test_a_violation_survives_a_restart_and_blocks_the_sweep() -> None:
 async def test_a_repeated_signal_of_the_violating_dump_does_not_sweep() -> None:
     tx = StateTx(sweep_rules(proven=True, nodes=["1"], edges=[]))
     await deliver(service.on_artist_message, RENAMED_ARTIST, tx)
-    await deliver(service.on_artist_message, {"type": "extraction_complete", "version": V1}, tx)
+    await deliver(service.on_artist_message, completion(V1), tx)
     restart()
 
-    await deliver(service.on_artist_message, {"type": "extraction_complete", "version": V1}, tx)
+    await deliver(service.on_artist_message, completion(V1), tx)
 
     assert not swept(tx)
     assert tx.state["artists"]["blocked"] is True
@@ -419,12 +428,12 @@ async def test_a_repeated_signal_of_the_violating_dump_does_not_sweep() -> None:
 async def test_a_clean_newer_dump_sweeps_and_lifts_the_block() -> None:
     tx = StateTx(sweep_rules(proven=True, nodes=["1"], edges=["MEMBER_OF-1-2"]))
     await deliver(service.on_artist_message, RENAMED_ARTIST, tx)
-    await deliver(service.on_artist_message, {"type": "extraction_complete", "version": V1}, tx)
+    await deliver(service.on_artist_message, completion(V1), tx)
     restart()
     with patch.object(service, "graph", graph_with(tx)):
         await service.load_contract_state()
 
-    await deliver(service.on_artist_message, {"type": "extraction_complete", "version": V2}, tx)
+    await deliver(service.on_artist_message, completion(V2), tx)
 
     assert swept(tx)
     assert len(tx.queries("REMOVE n.mbid")) == 1
@@ -435,10 +444,10 @@ async def test_a_clean_newer_dump_sweeps_and_lifts_the_block() -> None:
 async def test_a_violation_in_the_next_dump_keeps_it_blocked() -> None:
     tx = StateTx(sweep_rules(proven=True, nodes=["1"], edges=[]))
     await deliver(service.on_artist_message, RENAMED_ARTIST, tx)
-    await deliver(service.on_artist_message, {"type": "extraction_complete", "version": V1}, tx)
+    await deliver(service.on_artist_message, completion(V1), tx)
 
     await deliver(service.on_artist_message, RENAMED_ARTIST, tx)  # same process: the next dump's
-    await deliver(service.on_artist_message, {"type": "extraction_complete", "version": V2}, tx)
+    await deliver(service.on_artist_message, completion(V2), tx)
 
     assert not swept(tx)
     assert tx.state["artists"]["blocked_version"] == V2
@@ -493,7 +502,7 @@ async def test_a_pending_violation_is_flushed_before_the_signal_is_decided() -> 
     tx = FailsOnce(sweep_rules(proven=True, nodes=["1"], edges=[]))
     await deliver(service.on_artist_message, RENAMED_ARTIST, tx)  # requeued; its retry is behind the signal
 
-    result = await deliver(service.on_artist_message, {"type": "extraction_complete", "version": V1}, tx)
+    result = await deliver(service.on_artist_message, completion(V1), tx)
 
     assert result.settlement is Settlement.ACK
     assert not swept(tx)
@@ -513,7 +522,7 @@ async def test_a_signal_whose_pending_violation_cannot_be_flushed_is_retried() -
     tx = Unavailable(sweep_rules(proven=True, nodes=["1"], edges=[]))
     await deliver(service.on_artist_message, RENAMED_ARTIST, tx)
 
-    result = await deliver(service.on_artist_message, {"type": "extraction_complete", "version": V1}, tx)
+    result = await deliver(service.on_artist_message, completion(V1), tx)
 
     assert result.settlement is not Settlement.ACK
     assert not swept(tx)
@@ -525,24 +534,24 @@ async def test_a_violation_is_attributed_to_its_records_dump() -> None:
     tx = StateTx(sweep_rules(proven=True, nodes=["1"], edges=[]))
     await deliver(service.on_artist_message, {**RENAMED_ARTIST, "dump_version": V2}, tx)
 
-    await deliver(service.on_artist_message, {"type": "extraction_complete", "version": V1}, tx)
+    await deliver(service.on_artist_message, completion(V1), tx)
     assert swept(tx)
     assert tx.state["artists"]["violation_versions"] == [V2]
 
     restart()
     sweeps = len(tx.queries("WITH n LIMIT $limit"))
-    await deliver(service.on_artist_message, {"type": "extraction_complete", "version": V2}, tx)
+    await deliver(service.on_artist_message, completion(V2), tx)
     assert len(tx.queries("WITH n LIMIT $limit")) == sweeps
     assert tx.state["artists"]["blocked_version"] == V2
 
 
 async def test_an_older_signal_neither_sweeps_nor_closes_a_newer_violation() -> None:
     tx = StateTx(sweep_rules(proven=True, nodes=["1"], edges=[]))
-    await deliver(service.on_artist_message, {"type": "extraction_complete", "version": V2}, tx)
+    await deliver(service.on_artist_message, completion(V2), tx)
     await deliver(service.on_artist_message, {**RENAMED_ARTIST, "dump_version": "20270101"}, tx)
     sweeps = len(tx.queries("WITH n LIMIT $limit"))
 
-    result = await deliver(service.on_artist_message, {"type": "extraction_complete", "version": V1}, tx)
+    result = await deliver(service.on_artist_message, completion(V1), tx)
 
     assert result.settlement is Settlement.ACK
     assert len(tx.queries("WITH n LIMIT $limit")) == sweeps
@@ -556,12 +565,12 @@ async def test_a_retried_signal_keeps_its_decision_and_a_later_dumps_violation()
     tx.state["artists"] = {**StateTx.blank(), "gated_version": V1, "gate": "sweep"}  # V1 decided, then its sweep failed
     await deliver(service.on_artist_message, RENAMED_ARTIST, tx)  # V2's record, no dump version
 
-    await deliver(service.on_artist_message, {"type": "extraction_complete", "version": V1}, tx)
+    await deliver(service.on_artist_message, completion(V1), tx)
     assert swept(tx)
     assert tx.state["artists"]["unversioned_violation"] is True  # not taken by V1's retry
 
     sweeps = len(tx.queries("WITH n LIMIT $limit"))
-    await deliver(service.on_artist_message, {"type": "extraction_complete", "version": V2}, tx)
+    await deliver(service.on_artist_message, completion(V2), tx)
     assert len(tx.queries("WITH n LIMIT $limit")) == sweeps
 
 
@@ -569,7 +578,7 @@ async def test_a_contract_violation_on_another_stream_does_not_stop_this_sweep()
     tx = StateTx(sweep_rules(proven=True, nodes=[], edges=[]))
     tx.state["releases"] = {**StateTx.blank(), "blocked": True, "unversioned_violation": True}
 
-    await deliver(service.on_label_message, {"type": "extraction_complete", "version": V1}, tx)
+    await deliver(service.on_label_message, completion(V1), tx)
 
     assert len(tx.queries("WITH n LIMIT $limit")) == 2  # both passes of the labels sweep ran
 
@@ -579,7 +588,7 @@ async def test_a_failed_sweep_requeues_the_signal_without_completing_the_stream(
         async def run(self, query: str, **parameters: Any) -> Rows:  # noqa: ARG002
             raise RuntimeError("boom")
 
-    result = await deliver(service.on_artist_message, {"type": "extraction_complete", "version": "20261201"}, Failing())
+    result = await deliver(service.on_artist_message, completion("20261201"), Failing())
 
     assert result.settlement is Settlement.REQUEUE
     assert service.completed_files == set()
@@ -603,7 +612,7 @@ async def test_the_sweep_waits_for_records_delivered_before_it(monkeypatch: pyte
     with patch.object(service, "graph", graph):
         record = asyncio.create_task(service.on_label_message(Delivery({"id": "mb-l", "discogs_label_id": "1", "dump_version": "20261201"})))
         await asyncio.sleep(0)
-        signal = asyncio.create_task(service.on_label_message(Delivery({"type": "extraction_complete", "version": "20261201"})))
+        signal = asyncio.create_task(service.on_label_message(Delivery(completion("20261201"))))
         await asyncio.sleep(0.01)
         assert order == []  # the sweep is waiting on the record
         release.set()
@@ -617,7 +626,7 @@ async def test_the_sweep_waits_for_records_delivered_before_it(monkeypatch: pyte
 async def test_a_later_delivery_does_not_hold_up_the_sweep() -> None:
     tx = ScriptedTx()
     with patch.object(service, "graph", graph_with(tx)):
-        signal = asyncio.create_task(service.on_label_message(Delivery({"type": "extraction_complete", "version": "20261201"})))
+        signal = asyncio.create_task(service.on_label_message(Delivery(completion("20261201"))))
         await asyncio.sleep(0)  # the signal arrives and registers first
         # A delivery that arrives after the signal and has not settled while the signal runs.
         number, token = service._begin_delivery("labels")
@@ -723,3 +732,29 @@ async def test_a_candidate_restamped_under_the_lock_is_kept() -> None:
     assert not tx.queries("REMOVE n.mbid")
     lock = tx.queries("MATCH (n:Artist) WHERE")[0]
     assert "SET n._withdraw_lock = true REMOVE n._withdraw_lock" in lock
+
+
+@pytest.mark.parametrize(
+    ("record_counts", "expected"),
+    [
+        ({"artists": 3}, 3),
+        ({"artists": 0}, 0),
+        ({"labels": 3}, None),
+        ({"artists": -1}, None),
+        ({"artists": "3"}, None),
+        ({"artists": True}, None),
+        (None, None),
+        ([3], None),
+    ],
+)
+def test_only_a_whole_non_negative_count_for_the_stream_is_an_expected_count(record_counts: Any, expected: int | None) -> None:
+    assert service.expected_record_count(record_counts, "artists") == expected
+
+
+@pytest.mark.parametrize(
+    ("withdrawn", "held", "refused"),
+    [(100, 100, False), (101, 10000, False), (101, 2020, False), (101, 2000, True), (5000, 10000, True)],
+)
+def test_the_share_guard_refuses_only_past_both_the_floor_and_the_share(withdrawn: int, held: int, refused: bool) -> None:
+    with patch.object(service, "WITHDRAWAL_SHARE_FLOOR", 100), patch.object(service, "WITHDRAWAL_MAX_SHARE", 0.05):
+        assert service._exceeds_share(withdrawn, held) is refused
