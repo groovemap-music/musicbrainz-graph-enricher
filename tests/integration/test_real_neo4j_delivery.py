@@ -13,9 +13,12 @@ from meteorjson import dumps
 from neo4j import AsyncDriver, AsyncGraphDatabase
 
 import brainzgraphinator.brainzgraphinator as service
+from brainzgraphinator import _projections
 
 
 pytestmark = pytest.mark.integration
+
+DUMP_VERSION = "20261201"  # every record carries a usable dump version (F2)
 
 
 async def one(driver: AsyncDriver, query: str, **parameters: Any) -> dict[str, Any]:
@@ -91,7 +94,7 @@ async def test_run_delivery_commits_real_graph_write_before_ack(neo4j_driver: As
         await result.consume()
 
     delivery = CommitCheckingDelivery(
-        dumps({"id": mbid, "discogs_artist_id": discogs_id, "name": "Integration Artist", "relations": []}),
+        dumps({"id": mbid, "dump_version": DUMP_VERSION, "discogs_artist_id": discogs_id, "name": "Integration Artist", "relations": []}),
         neo4j_driver,
         discogs_id,
         mbid,
@@ -115,7 +118,7 @@ async def test_real_driver_connection_failure_is_throttled_and_requeued(neo4j_dr
         connection_timeout=0.1,
         max_transaction_retry_time=0,
     )
-    delivery = StrictDelivery(dumps({"id": "mb-unavailable", "discogs_artist_id": "missing", "relations": []}))
+    delivery = StrictDelivery(dumps({"id": "mb-unavailable", "dump_version": DUMP_VERSION, "discogs_artist_id": "missing", "relations": []}))
     backoff = OutageBackoff("integration", initial_delay=0, max_delay=0)
     try:
         with (
@@ -136,7 +139,8 @@ async def test_real_driver_connection_failure_is_throttled_and_requeued(neo4j_dr
 
 @pytest.mark.asyncio
 async def test_invalid_payload_is_rejected_without_touching_real_graph(neo4j_driver: AsyncDriver) -> None:
-    before = await one(neo4j_driver, "MATCH (node) RETURN count(node) AS count")
+    catalog = f"MATCH (node) WHERE NOT node:{_projections.CONTRACT_STATE_LABEL} RETURN count(node) AS count"
+    before = await one(neo4j_driver, catalog)
     delivery = StrictDelivery(dumps({"mbid": "missing-required-id"}))
     with (
         patch.object(service, "shutdown_requested", False),
@@ -144,7 +148,12 @@ async def test_invalid_payload_is_rejected_without_touching_real_graph(neo4j_dri
     ):
         result = await service.on_artist_message(delivery)  # type: ignore[arg-type]
 
-    after = await one(neo4j_driver, "MATCH (node) RETURN count(node) AS count")
     assert result == DeliveryResult(Settlement.REJECT, "failed", "ValidationError")
     assert delivery.settlements == [("nack", False)]
-    assert after == before
+    assert await one(neo4j_driver, catalog) == before
+    # The dead letter is recorded, before the reject, so it blocks the stream's withdrawal sweep.
+    state = await one(
+        neo4j_driver,
+        f"MATCH (s:{_projections.CONTRACT_STATE_LABEL} {{stream: 'artists'}}) RETURN s.blocked AS blocked, s.unversioned_violation AS unversioned",
+    )
+    assert state == {"blocked": True, "unversioned": True}

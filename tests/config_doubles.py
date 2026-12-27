@@ -1,4 +1,4 @@
-"""A stand-in for BrainzgraphinatorConfig whose numeric settings are real numbers, not mocks."""
+"""A stand-in for BrainzgraphinatorConfig whose numeric and choice settings are real values, not mocks."""
 
 from typing import Any
 from unittest.mock import MagicMock
@@ -16,6 +16,9 @@ def config_double(**overrides: Any) -> MagicMock:
         "batch_size": 100,
         "batch_linger": 0.05,
         "health_port": 8001,
+        "withdrawal": "true",
+        "withdrawal_max_share": 0.05,
+        "withdrawal_share_floor": 100,
     }
     values.update(overrides)
     return MagicMock(**values)

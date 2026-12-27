@@ -23,6 +23,8 @@ import brainzgraphinator.brainzgraphinator as service
 
 pytestmark = pytest.mark.integration
 
+DUMP_VERSION = "20261201"  # every record carries a usable dump version (F2)
+
 COUNT = 40
 
 
@@ -95,6 +97,7 @@ def messages() -> list[tuple[Any, Delivery]]:
                 Delivery(
                     {
                         "id": f"mb-a{i}",
+                        "dump_version": DUMP_VERSION,
                         "discogs_artist_id": f"a{i}" if i % 10 else None,
                         "type": "Person",
                         "relations": [
@@ -112,13 +115,16 @@ def messages() -> list[tuple[Any, Delivery]]:
                 ),
             )
         )
-        out.append((service.on_label_message, Delivery({"id": f"mb-l{i}", "discogs_label_id": f"l{i}", "label_code": i})))
+        out.append(
+            (service.on_label_message, Delivery({"id": f"mb-l{i}", "dump_version": DUMP_VERSION, "discogs_label_id": f"l{i}", "label_code": i}))
+        )
         out.append(
             (
                 service.on_release_group_message,
                 Delivery(
                     {
                         "id": f"mb-m{i}",
+                        "dump_version": DUMP_VERSION,
                         "discogs_master_id": f"m{i}" if i % 7 else "unmatched",
                         "secondary_types": ["Live"],
                     }
@@ -131,6 +137,7 @@ def messages() -> list[tuple[Any, Delivery]]:
                 Delivery(
                     {
                         "id": f"mb-r{i}",
+                        "dump_version": DUMP_VERSION,
                         "discogs_release_id": f"r{i}",
                         "barcode": str(i),
                         "release_events": [{"date": "1969", "area_name": "UK"}],
@@ -208,9 +215,9 @@ async def test_concurrent_deliveries_share_transactions(neo4j_driver: AsyncDrive
 @pytest.mark.asyncio
 async def test_poison_record_fails_alone(neo4j_driver: AsyncDriver) -> None:
     await seed(neo4j_driver)
-    good = [Delivery({"id": f"mb-l{i}", "discogs_label_id": f"l{i}", "label_code": i}) for i in range(5)]
+    good = [Delivery({"id": f"mb-l{i}", "dump_version": DUMP_VERSION, "discogs_label_id": f"l{i}", "label_code": i}) for i in range(5)]
     # Neo4j rejects a map as a property value, which fails the whole UNWIND statement.
-    poison = Delivery({"id": "mb-bad", "discogs_label_id": "l5", "area": {"nested": "map"}})
+    poison = Delivery({"id": "mb-bad", "dump_version": DUMP_VERSION, "discogs_label_id": "l5", "area": {"nested": "map"}})
     results = await deliver(True, [(service.on_label_message, d) for d in [*good[:2], poison, *good[2:]]], neo4j_driver)
 
     assert [r.settlement for r in results].count(Settlement.ACK) == 5
@@ -225,7 +232,7 @@ async def test_poison_record_fails_alone(neo4j_driver: AsyncDriver) -> None:
 @pytest.mark.asyncio
 async def test_transient_outage_requeues_every_member() -> None:
     unavailable = AsyncGraphDatabase.driver("bolt://127.0.0.1:1", auth=("neo4j", "disposable"), connection_timeout=0.1, max_transaction_retry_time=0)
-    deliveries = [Delivery({"id": f"mb-a{i}", "discogs_artist_id": f"a{i}", "relations": []}) for i in range(5)]
+    deliveries = [Delivery({"id": f"mb-a{i}", "dump_version": DUMP_VERSION, "discogs_artist_id": f"a{i}", "relations": []}) for i in range(5)]
     try:
         with patch.object(service, "outage_backoff", OutageBackoff("integration", initial_delay=0, max_delay=0)):
             results = await deliver(True, [(service.on_artist_message, d) for d in deliveries], unavailable)  # type: ignore[arg-type]

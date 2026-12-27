@@ -62,6 +62,7 @@ def release_event(name: str, *, discogs_release_id: int | None = 99999, canonica
         "mbid": "a5d5abbc-fb46-427c-9e5f-8da2f0bdbb18",
         "discogs_release_id": discogs_release_id,
         "barcode": "724384952051",
+        "dump_version": "20261201",
         "status": source.get("status"),
         "media_raw": source.get("media"),
     }

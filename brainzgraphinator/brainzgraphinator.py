@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING, Any
 import structlog
 from aio_pika.abc import AbstractIncomingMessage  # noqa: TC002 - runtime annotation introspection
 from common import (
+    DEFAULT_MAX_REQUEUES,
     AsyncResilientNeo4jDriver,
     AsyncResilientRabbitMQ,
     CircuitState,
@@ -26,6 +27,7 @@ from common import (
     HealthServer,
     OutageBackoff,
     Settlement,
+    broker_handouts,
     extract_context,
     flush_span,
     get_tracer,
@@ -36,6 +38,7 @@ from common import (
     shutdown_telemetry,
     start_event_loop_monitor,
 )
+from common.delivery import requeues_spent
 from common.runtime_metrics import SECONDS_DURATION_BUCKETS
 from common.telemetry import get_meter, provider_generation
 from meteorjson import JSONDecodeError, loads
@@ -99,11 +102,17 @@ completed_files: set[str] = set()  # Track which files have completed processing
 # missing key would otherwise read as "no Discogs match", so a renamed producer field would look
 # like a dump that links nothing. `contract_violations` counts them since this process started.
 contract_violations = {"artists": 0, "labels": 0, "release-groups": 0, "releases": 0}
-# The streams whose withdrawal sweep is blocked by a violation: a mirror of the persisted
-# (:MusicBrainzEnricherState) nodes (see _projections), loaded at startup and kept in step with
-# every write, so health reads the persisted flag without a query and stays unhealthy across a
-# restart. Cleared only when a newer dump of the stream completes with no violation.
+# Records dead-lettered for any reason (a contract violation, a value Neo4j rejects, a body that is
+# not JSON, requeues used up) since this process started. Each blocks its stream's withdrawal sweep.
+dead_lettered = {"artists": 0, "labels": 0, "release-groups": 0, "releases": 0}
+# The streams whose withdrawal sweep is blocked, by a dead-lettered record or a refused sweep: a
+# mirror of the persisted (:MusicBrainzEnricherState) nodes (see _projections), loaded at startup
+# and kept in step with every write, so health reads the persisted flag without a query and stays
+# unhealthy across a restart. Cleared only when a newer dump of the stream completes and sweeps.
 contract_blocked_streams: set[str] = set()
+# Why each blocked stream is blocked: {"version": the dump whose sweep was skipped (None until a
+# signal decided), "reason": a _projections.RefusalReason value}. Mirrors the same nodes.
+withdrawal_blocks: dict[str, dict[str, Any]] = {}
 # (stream, dump version) pairs this process has already persisted since the stream's last
 # extraction_complete, so a rename costs one state write per dump rather than one per record.
 _violation_persisted: set[tuple[str, str | None]] = set()
@@ -213,7 +222,20 @@ enrichment_stats = {
     "entities_withdrawn": 0,
     "relationships_withdrawn": 0,
     "contract_violations": 0,
+    "records_dead_lettered": 0,
 }
+
+# MB_WITHDRAWAL: "true" sweeps, "log-only" logs what a sweep would withdraw (or why it would be
+# refused) and changes nothing, "false" skips the sweep. A sweep that would withdraw more than
+# WITHDRAWAL_MAX_SHARE of a stream's MusicBrainz nodes, or of its relationships, is refused, unless
+# it withdraws at most WITHDRAWAL_SHARE_FLOOR of each. main() applies the validated settings.
+WITHDRAWAL_MODE = "true"
+WITHDRAWAL_MAX_SHARE = 0.05
+WITHDRAWAL_SHARE_FLOOR = 100
+# How many times extraction_complete is requeued, when fewer of its dump's records were applied
+# than it says were sent, before the sweep is refused. Records requeued after a transient failure
+# sit behind the signal on the queue; a requeue lets them land first.
+SHORTFALL_REDELIVERIES = 3
 
 # Deliveries of each stream that have started and not yet settled. extraction_complete waits for
 # the ones that started before it, so its withdrawal sweep never runs ahead of a record of the same
@@ -222,6 +244,10 @@ enrichment_stats = {
 _in_flight: dict[str, dict[int, asyncio.Future[None]]] = {}
 _delivery_sequence = 0
 _delivery_number: contextvars.ContextVar[int | None] = contextvars.ContextVar("musicbrainz_delivery_number", default=None)
+# extraction_complete deliveries of each stream still being decided, by arrival number. A record
+# that arrives after one waits for it, so the next dump's records cannot move the applied-record
+# ledger (see _projections) under the signal's count.
+_signals_in_progress: dict[str, dict[int, asyncio.Future[None]]] = {}
 
 # ── Telemetry ────────────────────────────────────────────────────────────
 #
@@ -612,7 +638,7 @@ def get_health_data() -> dict[str, Any]:
 
     violation_types = _contract_violation_types()
     if violation_types and not is_stuck:
-        active_task = "CONTRACT VIOLATION - records missing match keys were dead-lettered; withdrawal sweep blocked"
+        active_task = "WITHDRAWAL BLOCKED - a record was dead-lettered or a sweep was refused; see withdrawal_blocked"
 
     neo4j_circuit = _neo4j_circuit_state()
 
@@ -638,6 +664,9 @@ def get_health_data() -> dict[str, Any]:
         "consumer_alarm_types": alarm_types,
         "contract_violation_types": violation_types,
         "contract_violations": _contract_violations_snapshot(),
+        "dead_lettered": _dead_lettered_snapshot(),
+        "withdrawal_blocked": _withdrawal_blocks_snapshot(),
+        "withdrawal_mode": WITHDRAWAL_MODE,
         "neo4j_circuit": None if neo4j_circuit is None else neo4j_circuit.value,
         "completed_files": list(completed_files),
         "enrichment_stats": _get_enrichment_stats_snapshot(),
@@ -680,9 +709,24 @@ def _contract_violations_snapshot() -> dict[str, int]:
 
 
 def _contract_violation_types() -> list[str]:
-    """Data types whose withdrawal sweep is blocked by a persisted contract violation."""
+    """Data types whose withdrawal sweep is blocked (a dead-lettered record or a refused sweep)."""
     with _stats_thread_lock:
         return sorted(contract_blocked_streams)
+
+
+def _dead_lettered_snapshot() -> dict[str, int]:
+    """Thread-safe copy of the per-type dead-letter counts."""
+    with _stats_thread_lock:
+        return dead_lettered.copy()
+
+
+def _withdrawal_blocks_snapshot() -> dict[str, dict[str, Any]]:
+    """Each blocked stream with the dump whose sweep was skipped and why (thread-safe copy)."""
+    with _stats_thread_lock:
+        return {
+            stream: {"version": None, "reason": _projections.RefusalReason.DEAD_LETTERED.value, **withdrawal_blocks.get(stream, {})}
+            for stream in sorted(contract_blocked_streams)
+        }
 
 
 def _contract_lock() -> asyncio.Lock:
@@ -710,6 +754,9 @@ async def _contract_state_write(step: Any) -> Any:
 
 async def persist_contract_violation(data_type: str, version: str | None) -> None:
     """Persist that `data_type` dead-lettered a record of dump `version` (None when unknown).
+
+    Every dead letter of a record goes through here, not only contract violations: a record that
+    never stamped its node would otherwise have the node withdrawn by its dump's sweep.
 
     Runs before the delivery is rejected: if the write fails, the delivery is retried, and the
     violation stays pending in memory until the stream's next extraction_complete flushes it.
@@ -739,14 +786,59 @@ def _forget_persisted_violations(data_type: str) -> None:
 
 
 async def load_contract_state() -> list[str]:
-    """Read the persisted contract-violation state into the health mirror (startup)."""
-    streams = list(await _contract_state_write(_projections.blocked_streams) or [])
+    """Read the persisted withdrawal-block state into the health mirror (startup)."""
+    details = await _refresh_block_mirror()
+    if details:
+        logger.error("❌ Withdrawal sweeps are blocked", streams=sorted(details), blocks=details)
+    return sorted(details)
+
+
+async def _refresh_block_mirror() -> dict[str, dict[str, Any]]:
+    """Reload the health mirror from the persisted state; a violation not yet persisted stays in it."""
+    details: dict[str, dict[str, Any]] = dict(await _contract_state_write(_projections.blocked_details) or {})
     with _stats_thread_lock:
+        pending = {stream for stream, versions in _pending_violations.items() if versions}
         contract_blocked_streams.clear()
-        contract_blocked_streams.update(streams)
-    if streams:
-        logger.error("❌ Withdrawal sweeps are blocked by catalog-event contract violations", streams=streams)
-    return streams
+        contract_blocked_streams.update(details, pending)
+        withdrawal_blocks.clear()
+        withdrawal_blocks.update({stream: detail for stream, detail in details.items() if detail.get("reason") or detail.get("version")})
+    return details
+
+
+async def hold_back_sweep(data_type: str, version: str | None, error_type: str | None, *, best_effort: bool = False) -> DeliveryResult | None:
+    """Persist that a record of `data_type` is being dead-lettered, before it is, and count it.
+
+    Returns None to let the dead letter go ahead. When the state cannot be written, the record is
+    requeued instead (a REQUEUE result), so no record is dead-lettered unrecorded, unless
+    `best_effort`: its requeues are used up and it is dead-lettered regardless. The violation then
+    stays pending in memory for the stream's next extraction_complete, and after a restart the
+    signal's record count still misses the record and refuses the sweep.
+    """
+    try:
+        await persist_contract_violation(data_type, version)
+    except asyncio.CancelledError:
+        raise
+    except Exception as e:
+        if not best_effort:
+            logger.warning(
+                "⚠️ Could not record a dead letter; requeueing the record instead",
+                data_type=data_type,
+                version=version,
+                error_type=type(e).__name__,
+            )
+            return DeliveryResult(Settlement.REQUEUE, "failed", type(e).__name__)
+        logger.error(
+            "❌ Could not record a dead letter whose requeues are used up", data_type=data_type, version=version, error_type=type(e).__name__
+        )
+    global _stats_lock
+    if _stats_lock is None:
+        _stats_lock = asyncio.Lock()
+    async with _stats_lock:
+        with _stats_thread_lock:
+            dead_lettered[data_type] = dead_lettered.get(data_type, 0) + 1
+            enrichment_stats["records_dead_lettered"] += 1
+    logger.error("❌ Dead-lettering a record blocks its stream's withdrawal sweep", data_type=data_type, version=version, error_type=error_type)
+    return None
 
 
 async def _count_contract_violation(data_type: str) -> None:
@@ -926,9 +1018,8 @@ async def check_all_consumers_idle() -> bool:
 
 async def check_file_completion(data: dict[str, Any], data_type: str, message: AbstractIncomingMessage) -> bool:
     """Check if message is a file completion or extraction completion message."""
-    # Settlement belongs to common.run_delivery; retain the parameter as part of this public
-    # helper's introspected compatibility surface.
-    _ = message
+    # Settlement belongs to common.run_delivery; the message is read only for how often the broker
+    # has handed it out (see sweep_withdrawn's record-count check).
     if data.get("type") == "file_complete":
         total_processed = data.get("total_processed", 0)
         logger.info(f"✅ File processing complete for {data_type}! Total records processed: {total_processed}")
@@ -951,7 +1042,8 @@ async def check_file_completion(data: dict[str, Any], data_type: str, message: A
 
         # Withdraw what this dump no longer asserts before the stream is marked complete. A
         # failure raises, and the delivery is requeued and swept again: the sweep is idempotent.
-        await sweep_withdrawn(data_type, data.get("version"))
+        with _signal_in_progress(data_type):
+            await sweep_withdrawn(data_type, data.get("version"), data.get("record_counts"), attempt=broker_handouts(message))
 
         # extraction_complete is this type's terminal signal, so it must also
         # (re-)mark the type complete. completed_files is otherwise written only by
@@ -969,6 +1061,63 @@ async def check_file_completion(data: dict[str, Any], data_type: str, message: A
         return True
 
     return False
+
+
+@contextlib.contextmanager
+def _signal_in_progress(data_type: str) -> Iterator[None]:
+    """Hold back the stream's records that arrive after this signal until it is decided."""
+    own = _delivery_number.get()
+    if own is None:
+        yield
+        return
+    future = asyncio.get_running_loop().create_future()
+    _signals_in_progress.setdefault(data_type, {})[own] = future
+    try:
+        yield
+    finally:
+        _signals_in_progress.get(data_type, {}).pop(own, None)
+        if not future.done():
+            future.set_result(None)
+
+
+async def _wait_for_earlier_signals(data_type: str) -> None:
+    """Wait until every extraction_complete of this stream that arrived before the caller is decided."""
+    own = _delivery_number.get()
+    earlier = [future for number, future in _signals_in_progress.get(data_type, {}).items() if own is None or number < own]
+    if earlier:
+        await asyncio.wait(earlier)
+
+
+class SweepDeferredError(RuntimeError):
+    """extraction_complete came before all of its dump's records were applied; requeue it."""
+
+
+def expected_record_count(record_counts: Any, data_type: str) -> int | None:
+    """The signal's count of records the producer sent for this stream, or None when it has none."""
+    if not isinstance(record_counts, dict):
+        return None
+    count = record_counts.get(data_type)
+    return count if isinstance(count, int) and not isinstance(count, bool) and count >= 0 else None
+
+
+def _exceeds_share(withdrawn: int, held: int) -> bool:
+    return withdrawn > WITHDRAWAL_SHARE_FLOOR and withdrawn > WITHDRAWAL_MAX_SHARE * held
+
+
+async def _read(step: Any) -> Any:
+    """Run one read step in its own read transaction and return its value."""
+    if graph is None:
+        raise RuntimeError("Neo4j driver not initialized")
+    value: Any = None
+    async with graph.session(database="neo4j") as session:
+
+        async def tx_fn(tx: Any) -> bool:
+            nonlocal value
+            value = await step(tx)
+            return True
+
+        await session.execute_read(tx_fn)
+    return value
 
 
 async def _settle_earlier_deliveries(data_type: str) -> None:
@@ -1000,6 +1149,19 @@ async def _sweep_in_chunks(step: Any) -> tuple[int, int, int]:
             return totals[0], totals[1], totals[2]
 
 
+async def ensure_record_ledger() -> None:
+    """Create the applied-record ledger's uniqueness constraints, if absent (startup).
+
+    Each schema statement runs alone in an auto-commit transaction, as Neo4j requires.
+    """
+    if graph is None:
+        raise RuntimeError("Neo4j driver not initialized")
+    for statement in _projections.RECORD_LEDGER_SCHEMA:
+        async with graph.session(database="neo4j") as session:
+            result = await session.run(statement)
+            await result.consume()
+
+
 async def split_shared_memberships() -> int:
     """Split every membership MusicBrainz and Discogs hold in one edge; return how many were split.
 
@@ -1013,7 +1175,7 @@ async def split_shared_memberships() -> int:
     return split
 
 
-async def sweep_withdrawn(data_type: str, version: Any) -> None:
+async def sweep_withdrawn(data_type: str, version: Any, record_counts: Any = None, *, attempt: int = 0) -> None:
     """Withdraw the MusicBrainz data the completed dump `version` no longer asserts for this stream.
 
     Nodes and artist relationships stamped by an older dump lose their MusicBrainz properties and
@@ -1021,46 +1183,96 @@ async def sweep_withdrawn(data_type: str, version: Any) -> None:
     is included once the graph proves an earlier dump was stamped. A version that is not a dump
     version orders nothing, so the sweep is skipped.
 
-    A stream whose dump dead-lettered a record for a missing match key is not swept either: that
-    record's node was never stamped by this dump, so the sweep would withdraw data the dump still
-    has, under a producer field rename every node of the stream. The decision reads the persisted
-    state (see `_projections.gate_withdrawal`), so a restart in between does not lift it. The sweep
-    stays blocked until a newer dump completes with no violation; that dump sweeps and clears it.
+    The sweep removes whatever the dump did not stamp, so it runs only when the dump was applied in
+    full. It is refused (logged at error, recorded on the stream's state node, health `unhealthy`):
+
+    - when a record of the stream was dead-lettered, for any reason, since the last decided signal:
+      that record's node was never stamped by this dump (see `_projections.gate_withdrawal`);
+    - when the signal's `record_counts` has no count for the stream, or this service applied fewer
+      distinct records of the dump than it says were sent (see the applied-record ledger in
+      `_projections`). The first `SHORTFALL_REDELIVERIES` times the signal is requeued instead,
+      so records requeued behind it after a transient failure land first;
+    - when it would withdraw more than `WITHDRAWAL_MAX_SHARE` of the stream's MusicBrainz nodes, or
+      of its relationships (and more than `WITHDRAWAL_SHARE_FLOOR` of them).
+
+    Each decision reads the persisted state, so a restart in between does not lift it, and a
+    redelivered signal keeps its decision. The stream stays blocked until a newer dump completes
+    and sweeps; that dump clears it. `WITHDRAWAL_MODE` "false" skips all of this, and "log-only"
+    reports what would happen and writes nothing.
     """
     dump_version = _projections.dump_version_of(version)
     if dump_version is None:
         logger.warning("⚠️ Skipping the withdrawal sweep: extraction_complete has no dump version", data_type=data_type, version=version)
         return
+    if WITHDRAWAL_MODE == "false":
+        logger.warning("⚠️ Skipping the withdrawal sweep: MB_WITHDRAWAL=false", data_type=data_type, version=dump_version)
+        return
     if graph is None:
         raise RuntimeError("Neo4j driver not initialized")
+    dry_run = WITHDRAWAL_MODE == "log-only"
     await _settle_earlier_deliveries(data_type)
-    # After the earlier deliveries settled, so a violation of this dump still in flight is persisted.
-    # A violation whose write failed is flushed first; if it still fails, this signal is retried.
+    # After the earlier deliveries settled, so a dead letter of this dump still in flight is persisted.
+    # A dead letter whose write failed is flushed first; if it still fails, this signal is retried.
     async with _contract_lock():
         await _flush_pending_violations(data_type)
-        gate = await _contract_state_write(lambda tx: _projections.gate_withdrawal(tx, data_type, dump_version))
-        _forget_persisted_violations(data_type)  # the gate closed them; later ones are written again
+        gate = await _contract_state_write(lambda tx: _projections.gate_withdrawal(tx, data_type, dump_version, dry_run=dry_run))
+        if not dry_run:
+            _forget_persisted_violations(data_type)  # the gate closed them; later ones are written again
     if gate is _projections.SweepGate.SKIP_STALE:
         logger.warning("⚠️ Skipping the withdrawal sweep: a newer extraction_complete was already handled", data_type=data_type, version=dump_version)
         return
     if gate in _projections.SKIPPED_GATES:
-        logger.error(
-            "❌ Skipping the withdrawal sweep: records of this stream were dead-lettered for missing match keys",
-            data_type=data_type,
-            version=dump_version,
-            reason=gate.value,
-        )
+        blocks = await _refresh_block_mirror()
+        reason = blocks.get(data_type, {}).get("reason") or _projections.RefusalReason.DEAD_LETTERED.value
+        _log_refusal(data_type, dump_version, reason, dry_run=dry_run, gate=gate.value)
         return
 
-    proven = False
-    async with graph.session(database="neo4j") as session:
-
-        async def prove(tx: Any) -> bool:
-            nonlocal proven
-            proven = await _projections.withdrawal_proven(tx, data_type, dump_version)
-            return True
-
-        await session.execute_read(prove)
+    proven = bool(await _read(lambda tx: _projections.withdrawal_proven(tx, data_type, dump_version)))
+    refusal: _projections.RefusalReason | None = None
+    expected = expected_record_count(record_counts, data_type)
+    applied: int | None = None
+    plan: _projections.WithdrawalPlan | None = None
+    if expected is None:
+        refusal = _projections.RefusalReason.NO_RECORD_COUNT
+    else:
+        applied = int(await _read(lambda tx: _projections.count_applied(tx, data_type, dump_version)) or 0)
+        if applied < expected:
+            if attempt < SHORTFALL_REDELIVERIES and not dry_run:
+                logger.warning(
+                    "⏳ Requeueing extraction_complete: fewer of its records were applied than it sent",
+                    data_type=data_type,
+                    version=dump_version,
+                    expected=expected,
+                    applied=applied,
+                    attempt=attempt,
+                )
+                raise SweepDeferredError(f"{applied} of {expected} {data_type} records of dump {dump_version} applied")
+            refusal = _projections.RefusalReason.RECORD_COUNT_SHORTFALL
+        elif applied > expected:
+            logger.warning(
+                "⚠️ More records of the dump were applied than it says were sent",
+                data_type=data_type,
+                version=dump_version,
+                expected=expected,
+                applied=applied,
+            )
+    if refusal is None:
+        plan = await _read(lambda tx: _projections.withdrawal_plan(tx, data_type, dump_version, proven=proven))
+        if plan is not None and (_exceeds_share(plan.nodes, plan.nodes_held) or _exceeds_share(plan.relationships, plan.relationships_held)):
+            refusal = _projections.RefusalReason.WITHDRAWAL_SHARE
+    details: dict[str, Any] = {"expected": expected, "applied": applied, **({} if plan is None else plan._asdict())}
+    if refusal is not None:
+        if not dry_run:
+            async with _contract_lock():
+                await _contract_state_write(lambda tx: _projections.refuse_withdrawal(tx, data_type, dump_version, refusal))
+            await _refresh_block_mirror()
+        _log_refusal(data_type, dump_version, refusal.value, dry_run=dry_run, **details)
+        return
+    if dry_run:
+        logger.warning(
+            "🔍 MB_WITHDRAWAL=log-only: the withdrawal sweep would run; nothing was withdrawn", data_type=data_type, version=dump_version, **details
+        )
+        return
 
     # Unstamped data first, then older stamps: the older stamps are the proof, so a sweep that
     # fails part-way and is redelivered still finds it. Relationships before nodes, for the same
@@ -1087,10 +1299,9 @@ async def sweep_withdrawn(data_type: str, version: Any) -> None:
     if gate is _projections.SweepGate.SWEEP_AND_CLEAR:
         async with _contract_lock():
             cleared = await _contract_state_write(lambda tx: _projections.lift_contract_block(tx, data_type))
-            if cleared:
-                with _stats_thread_lock:
-                    contract_blocked_streams.discard(data_type)
-        logger.info("✅ A clean dump lifted the stream's contract-violation block", data_type=data_type, version=dump_version, cleared=cleared)
+        await _refresh_block_mirror()
+        logger.info("✅ A clean dump lifted the stream's withdrawal block", data_type=data_type, version=dump_version, cleared=cleared)
+    pruned, _, _ = await _sweep_in_chunks(lambda tx: _projections.prune_applied(tx, data_type, dump_version))
     logger.info(
         "🧹 Withdrew MusicBrainz data the dump no longer has",
         data_type=data_type,
@@ -1099,7 +1310,14 @@ async def sweep_withdrawn(data_type: str, version: Any) -> None:
         relationships_deleted=deleted,
         relationships_unclaimed=unclaimed,
         unstamped_included=proven,
+        records_applied=applied,
+        ledger_pruned=pruned,
     )
+
+
+def _log_refusal(data_type: str, version: str, reason: str, *, dry_run: bool, **details: Any) -> None:
+    message = "❌ MB_WITHDRAWAL=log-only: the withdrawal sweep would be refused" if dry_run else "❌ Refusing the withdrawal sweep"
+    logger.error(message, data_type=data_type, version=version, reason=reason, **details)
 
 
 async def enrich_artist(tx: Any, record: dict[str, Any], stats: dict[str, int] | None = None) -> bool:
@@ -1268,6 +1486,7 @@ class WriteBatcher:
                     nonlocal outcome
                     stats = dict.fromkeys(enrichment_stats, 0)
                     flags = await batch_projection(tx, records, stats)
+                    await _projections.mark_applied(tx, self.data_type, records)
                     outcome = (flags, stats)
                     return True
 
@@ -1293,7 +1512,9 @@ class WriteBatcher:
                 async def tx_fn(tx: Any) -> bool:
                     for key in stats:
                         stats[key] = 0
-                    return bool(await self.enrich_fn(tx, item.record, stats))
+                    written = bool(await self.enrich_fn(tx, item.record, stats))
+                    await _projections.mark_applied(tx, self.data_type, [item.record])
+                    return written
 
                 await session.execute_write(tx_fn)
             await _merge_global_stats(stats, entity_keys=False)
@@ -1345,7 +1566,9 @@ async def _write_single(data_type: str, enrich_fn: _projections.Projection, body
             async def tx_fn(tx: Any) -> bool:
                 for key in local_stats:
                     local_stats[key] = 0
-                return bool(await enrich_fn(tx, body, local_stats))
+                written = bool(await enrich_fn(tx, body, local_stats))
+                await _projections.mark_applied(tx, data_type, [body])
+                return written
 
             started = time.perf_counter()
             try:
@@ -1375,14 +1598,46 @@ def make_message_handler(data_type: str, enrich_fn: _projections.Projection) -> 
             return DeliveryResult(Settlement.DEFER, "shutdown")
 
         async def operation() -> DeliveryResult:
+            # What the attempt learned about the delivery before it settled: the record's dump
+            # version, and whether it is a control event (which no dead letter is recorded for).
+            seen: dict[str, Any] = {"version": None, "control": False}
+            try:
+                result = await attempt(seen)
+            except asyncio.CancelledError:
+                raise
+            except Exception as error:
+                if not seen["control"]:
+                    if classify_delivery_failure(error) is FailureKind.DETERMINISTIC:
+                        # Rejected straight to the dead-letter queue by the classifier.
+                        held = await hold_back_sweep(data_type, seen["version"], type(error).__name__)
+                        if held is not None:
+                            return held
+                    elif requeues_spent(message, DEFAULT_MAX_REQUEUES):
+                        # common.run_delivery dead-letters this requeue: its budget is spent.
+                        await hold_back_sweep(data_type, seen["version"], type(error).__name__, best_effort=True)
+                raise
+            if seen["control"]:
+                return result
+            if result.settlement is Settlement.REJECT:
+                held = await hold_back_sweep(data_type, seen["version"], result.error_type)
+                if held is not None:
+                    return held
+            elif result.settlement is Settlement.REQUEUE and requeues_spent(message, DEFAULT_MAX_REQUEUES):
+                await hold_back_sweep(data_type, seen["version"], result.error_type, best_effort=True)
+            return result
+
+        async def attempt(seen: dict[str, Any]) -> DeliveryResult:
             try:
                 logger.debug("🔄 Received MusicBrainz message", data_type=data_type)
                 body: dict[str, Any] = loads(message.body)
                 if not isinstance(body, dict):
                     raise InvalidMessageError(f"message body is a JSON {type(body).__name__}, not an object")
+                seen["version"] = _projections.record_dump_version(body)
+                seen["control"] = body.get("type") in {"file_complete", "extraction_complete"}
 
                 if await check_file_completion(body, data_type, message):
                     return DeliveryResult(Settlement.ACK, "control")
+                seen["control"] = False
 
                 # Records after completion re-arm this type's starvation alarm
                 # and invalidate the previous extraction's grace timer.
@@ -1404,7 +1659,9 @@ def make_message_handler(data_type: str, enrich_fn: _projections.Projection) -> 
 
                 # A record without a key the enricher matches on would be acked as unmatched,
                 # so a producer that renamed the key would look like a dump linking nothing.
-                # Null is a real "no cross-reference"; absence is a contract violation.
+                # Null is a real "no cross-reference"; absence is a contract violation. So is a
+                # record without a usable dump_version: it would stamp nothing, and its dump's
+                # sweep would withdraw its node.
                 missing = missing_match_keys(data_type, body)
                 if missing:
                     await persist_contract_violation(data_type, _projections.record_dump_version(body))
@@ -1420,6 +1677,10 @@ def make_message_handler(data_type: str, enrich_fn: _projections.Projection) -> 
 
                 if graph is None:
                     raise RuntimeError("Neo4j driver not initialized")
+
+                # Behind an extraction_complete still being decided, so the next dump's records
+                # cannot change what the signal counts as applied.
+                await _wait_for_earlier_signals(data_type)
 
                 # Use local counters inside the transaction to avoid race conditions
                 # with concurrent messages mutating the global enrichment_stats dict.
@@ -1728,6 +1989,7 @@ async def main() -> int:
     global config, graph, queues, rabbitmq_manager, active_connection, active_channel, connection_check_task, consumer_watch_started_at
     global startup_complete, startup_task
     global CONSUMER_CANCEL_DELAY, QUEUE_CHECK_INTERVAL, STUCK_CHECK_INTERVAL, STARTUP_IDLE_TIMEOUT, IDLE_LOG_INTERVAL, BATCH_SIZE, BATCH_LINGER
+    global WITHDRAWAL_MODE, WITHDRAWAL_MAX_SHARE, WITHDRAWAL_SHARE_FLOOR
 
     startup_complete = False
     startup_task = "Initializing Neo4j connection"
@@ -1767,6 +2029,9 @@ async def main() -> int:
     IDLE_LOG_INTERVAL = config.idle_log_interval
     BATCH_SIZE = config.batch_size
     BATCH_LINGER = config.batch_linger
+    WITHDRAWAL_MODE = config.withdrawal
+    WITHDRAWAL_MAX_SHARE = config.withdrawal_max_share
+    WITHDRAWAL_SHARE_FLOOR = config.withdrawal_share_floor
 
     # Add startup delay for dependent services
     startup_delay = config.startup_delay
@@ -1806,13 +2071,17 @@ async def main() -> int:
         shutdown_telemetry()
         return EXIT_STARTUP_FAILED
 
-    # Health reports a persisted contract violation from the first answer after a restart.
+    # Health reports a persisted withdrawal block from the first answer after a restart, and the
+    # applied-record ledger has its key constraint and count index before any record is marked.
     try:
+        await ensure_record_ledger()
         await load_contract_state()
     except Exception as e:
-        logger.error("❌ Failed to read the contract-violation state", error=str(e))
+        logger.error("❌ Failed to prepare the withdrawal state", error=str(e))
         shutdown_telemetry()
         return EXIT_STARTUP_FAILED
+    if WITHDRAWAL_MODE != "true":
+        logger.warning("⚠️ The withdrawal sweep is not removing data", mode=WITHDRAWAL_MODE)
 
     print(STARTUP_BANNER)
     startup_task = "Connecting to RabbitMQ"

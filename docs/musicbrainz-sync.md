@@ -90,8 +90,10 @@ They update completion state, acknowledge the event, and may schedule consumer c
 Before that, `extraction_complete` withdraws from the graph what its dump no longer asserts:
 MusicBrainz properties on nodes it no longer links, and relationships it no longer has. Records are
 stamped with their `dump_version` for this, and a record older than the data it would overwrite is
-skipped. See [dump versions and withdrawal](graph-enrichment.md#dump-versions-and-withdrawal)
-and [completion signals](file-completion-tracking.md).
+skipped. The sweep runs only for a dump applied in full; otherwise it is refused (see
+[when the sweep is refused](graph-enrichment.md#when-the-sweep-is-refused)). See
+[dump versions and withdrawal](graph-enrichment.md#dump-versions-and-withdrawal) and
+[completion signals](file-completion-tracking.md).
 
 ## Observability
 

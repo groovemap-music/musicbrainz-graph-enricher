@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import hashlib
 import os
-import re
 from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Any, NamedTuple, Protocol
@@ -12,6 +11,8 @@ from typing import Any, NamedTuple, Protocol
 import meteorjson
 import structlog
 from common.media import families_of, map_musicbrainz_release, medium_label
+
+from brainzgraphinator import match_keys as _match_keys
 
 
 logger = structlog.get_logger(__name__)
@@ -340,12 +341,11 @@ def payload_hash(*parts: Any) -> str:
 # so a dead letter replayed after a newer dump cannot bring back what that dump dropped. A record
 # with no version never replaces a stamped node; a node with no stamp takes any record.
 
-DUMP_VERSION_SHAPE = re.compile(r"\d{8}(?:-\d{6})?")
-
-
-def dump_version_of(value: Any) -> str | None:
-    """Return the value as a dump version when it is shaped like one, else `None`."""
-    return value if isinstance(value, str) and DUMP_VERSION_SHAPE.fullmatch(value) else None
+# A record with no usable version is dead-lettered before it reaches a projection (it lacks the
+# `dump_version` match key, see match_keys), so the `None` branches below serve only data written
+# before that rule and the per-record functions called directly.
+DUMP_VERSION_SHAPE = _match_keys.DUMP_VERSION_SHAPE
+dump_version_of = _match_keys.dump_version_of
 
 
 def record_dump_version(record: dict[str, Any]) -> str | None:
@@ -488,12 +488,13 @@ class Match(StrEnum):
     AMBIGUOUS = "entities_skipped_ambiguous_match"  # its dump links another MBID to the same node
 
 
-# ── Contract-violation state ─────────────────────────────────────────────
+# ── Withdrawal-block state ───────────────────────────────────────────────
 #
-# A record dead-lettered for a missing match key (see match_keys) never stamps its node with the
-# dump, so the extraction_complete sweep would withdraw data the dump still has: under a producer
-# field rename, every node of the stream. Whether a stream is in that state must survive a restart,
-# because the violation also turns health unhealthy and an orchestrator may restart the service for
+# A record that is dead-lettered, for any reason (a missing match key, a value Neo4j rejects, a body
+# that is not JSON, its requeues used up), never stamps its node with the dump, so the
+# extraction_complete sweep would withdraw data the dump still has: under a producer field rename
+# or a changed value shape, every node of the stream. Whether a stream is in that state must survive
+# a restart, because it also turns health unhealthy and an orchestrator may restart the service for
 # it. It is kept in the graph the sweep reads, one node per stream:
 #
 #   (:MusicBrainzEnricherState {stream})
@@ -501,7 +502,11 @@ class Match(StrEnum):
 #     .violation_versions     dump versions of dead-lettered records no signal has closed yet
 #     .unversioned_violation  a dead-lettered record carried no usable dump version
 #     .blocked_version        the newest dump whose extraction_complete skipped the sweep
+#     .blocked_reason         why it skipped: a `RefusalReason`
 #     .gated_version, .gate   the newest extraction_complete decided, and what was decided
+#
+# A signal the dead letters let through can still be refused (see `RefusalReason`): it is then
+# recorded the same way, so a redelivery of it reuses the refusal and a clean newer dump lifts it.
 #
 # A violation is attributed to its record's dump version. A record without one is attributed to
 # the next extraction_complete of its stream, which on a stream's queue follows the dump's records.
@@ -521,7 +526,10 @@ FLAG_CONTRACT_VIOLATION = (
     "s.violation_versions = CASE WHEN $version IS NULL OR $version IN versions THEN versions ELSE versions + $version END, "
     "s.unversioned_violation = coalesce(s.unversioned_violation, false) OR $version IS NULL"
 )
-BLOCKED_STREAMS = f"MATCH (s:{CONTRACT_STATE_LABEL}) WHERE s.blocked RETURN DISTINCT s.stream AS stream"
+BLOCKED_STREAMS = (
+    f"MATCH (s:{CONTRACT_STATE_LABEL}) WHERE s.blocked "
+    "RETURN s.stream AS stream, s.blocked_version AS blocked_version, s.blocked_reason AS blocked_reason"
+)
 # The no-op write takes the node's write lock before the read, so a violation committed by a
 # concurrent delivery cannot land between the read and the write below and be lost.
 LOCK_CONTRACT_STATE = (
@@ -534,13 +542,21 @@ LOCK_CONTRACT_STATE = (
 WRITE_CONTRACT_STATE = (
     f"MATCH (s:{CONTRACT_STATE_LABEL} {{stream: $stream}}) "
     "SET s.blocked = $blocked, s.violation_versions = $violation_versions, s.unversioned_violation = $unversioned_violation, "
-    "s.blocked_version = $blocked_version, s.gated_version = $gated_version, s.gate = $gate"
+    "s.blocked_version = $blocked_version, s.gated_version = $gated_version, s.gate = $gate, "
+    "s.blocked_reason = coalesce($blocked_reason, s.blocked_reason)"
+)
+# Only while `version` is still the newest decided signal: a newer one has replaced the decision.
+REFUSE_WITHDRAWAL = (
+    f"MATCH (s:{CONTRACT_STATE_LABEL} {{stream: $stream}}) WHERE s.gated_version = $version "
+    "SET s.blocked = true, s.gate = $gate, s.blocked_reason = $reason, s.refused_at = $now, "
+    "s.blocked_version = CASE WHEN s.blocked_version IS NULL OR s.blocked_version < $version THEN $version ELSE s.blocked_version END "
+    "RETURN count(s) AS refused"
 )
 # A violation recorded after the gate (a later dump's, or a redelivered record of this one) keeps it.
 LIFT_CONTRACT_BLOCK = (
     f"MATCH (s:{CONTRACT_STATE_LABEL} {{stream: $stream}}) "
     "WHERE size(coalesce(s.violation_versions, [])) = 0 AND NOT coalesce(s.unversioned_violation, false) "
-    "SET s.blocked = false, s.lifted_at = $now "
+    "SET s.blocked = false, s.blocked_reason = null, s.lifted_at = $now "
     f"WITH count(*) AS lifted OPTIONAL MATCH (rest:{CONTRACT_STATE_LABEL} {{stream: $stream}}) WHERE rest.blocked "
     "RETURN lifted, count(rest) AS remaining"
 )
@@ -554,9 +570,19 @@ class SweepGate(StrEnum):
     SKIP_VIOLATIONS = "skip_violations"  # this dump dead-lettered a record
     SKIP_REPEAT = "skip_repeat"  # a redelivery of a signal that already skipped
     SKIP_STALE = "skip_stale"  # older than a signal already decided
+    SKIP_REFUSED = "skip_refused"  # no dead letter, but the sweep was refused (see RefusalReason)
 
 
-SKIPPED_GATES = frozenset({SweepGate.SKIP_VIOLATIONS, SweepGate.SKIP_REPEAT, SweepGate.SKIP_STALE})
+SKIPPED_GATES = frozenset({SweepGate.SKIP_VIOLATIONS, SweepGate.SKIP_REPEAT, SweepGate.SKIP_STALE, SweepGate.SKIP_REFUSED})
+
+
+class RefusalReason(StrEnum):
+    """Why a stream's withdrawal sweep did not run; recorded as `blocked_reason`."""
+
+    DEAD_LETTERED = "dead_lettered"  # a record of the dump was rejected or dead-lettered
+    NO_RECORD_COUNT = "no_record_count"  # the signal carries no usable record_counts for the stream
+    RECORD_COUNT_SHORTFALL = "record_count_shortfall"  # fewer of the dump's records were applied than it sent
+    WITHDRAWAL_SHARE = "withdrawal_share"  # it would withdraw more than the configured share of the stream
 
 
 async def flag_contract_violation(tx: Any, data_type: str, version: str | None) -> None:
@@ -565,9 +591,21 @@ async def flag_contract_violation(tx: Any, data_type: str, version: str | None) 
 
 
 async def blocked_streams(tx: Any) -> list[str]:
-    """The streams whose withdrawal sweep is blocked by a contract violation."""
-    result = await tx.run(BLOCKED_STREAMS)
-    return sorted({str(row["stream"]) async for row in result})
+    """The streams whose withdrawal sweep is blocked."""
+    return sorted(await blocked_details(tx))
+
+
+async def blocked_details(tx: Any) -> dict[str, dict[str, Any]]:
+    """Each blocked stream with the dump whose sweep it last skipped and why (`None`: not decided yet)."""
+    details: dict[str, dict[str, Any]] = {}
+    async for row in await tx.run(BLOCKED_STREAMS):
+        found = details.setdefault(str(row["stream"]), {"version": None, "reason": None})
+        version = row.get("blocked_version")
+        if version is not None and (found["version"] is None or str(version) > found["version"]):
+            found["version"], found["reason"] = str(version), row.get("blocked_reason")
+        elif found["reason"] is None:
+            found["reason"] = row.get("blocked_reason")
+    return details
 
 
 def _newest(values: Any) -> str | None:
@@ -575,8 +613,11 @@ def _newest(values: Any) -> str | None:
     return max(present) if present else None
 
 
-async def gate_withdrawal(tx: Any, data_type: str, version: str) -> SweepGate:
-    """Decide whether dump `version`'s extraction_complete may sweep, and close the dump's violations."""
+async def gate_withdrawal(tx: Any, data_type: str, version: str, *, dry_run: bool = False) -> SweepGate:
+    """Decide whether dump `version`'s extraction_complete may sweep, and close the dump's violations.
+
+    `dry_run` decides without writing the decision (the log-only withdrawal mode).
+    """
     rows = [row async for row in await tx.run(LOCK_CONTRACT_STATE, stream=data_type)]
     blocked = any(row["blocked"] for row in rows)
     versions = sorted({str(v) for row in rows for v in row["violation_versions"]})
@@ -601,6 +642,8 @@ async def gate_withdrawal(tx: Any, data_type: str, version: str) -> SweepGate:
         gate, unversioned_left = (SweepGate.SWEEP_AND_CLEAR if blocked else SweepGate.SWEEP), False
     if gate is SweepGate.SKIP_VIOLATIONS:
         blocked, blocked_version = True, _newest([blocked_version, version])
+    if dry_run:
+        return gate
     await tx.run(
         WRITE_CONTRACT_STATE,
         stream=data_type,
@@ -610,8 +653,27 @@ async def gate_withdrawal(tx: Any, data_type: str, version: str) -> SweepGate:
         blocked_version=blocked_version,
         gated_version=version,
         gate=gate.value,
+        blocked_reason=RefusalReason.DEAD_LETTERED.value if gate is SweepGate.SKIP_VIOLATIONS else None,
     )
     return gate
+
+
+async def refuse_withdrawal(tx: Any, data_type: str, version: str, reason: RefusalReason) -> bool:
+    """Record that dump `version`'s sweep, which `gate_withdrawal` let through, was refused.
+
+    The stream is then blocked, a redelivery of the signal skips as a repeat, and a clean newer
+    dump lifts it. Returns False when a newer signal was decided meanwhile (nothing is written).
+    """
+    result = await tx.run(
+        REFUSE_WITHDRAWAL,
+        stream=data_type,
+        version=version,
+        gate=SweepGate.SKIP_REFUSED.value,
+        reason=reason.value,
+        now=datetime.now(UTC).isoformat(),
+    )
+    row = await result.single()
+    return row is not None and int(row["refused"]) > 0
 
 
 async def lift_contract_block(tx: Any, data_type: str) -> bool:
@@ -1509,6 +1571,144 @@ async def withdraw_stale_relationships(
         )
         unclaimed = int((await result.single())["n"])
     return len(candidates), deleted, unclaimed
+
+
+class WithdrawalPlan(NamedTuple):
+    """What one sweep would withdraw, beside what the stream holds, read before it withdraws anything."""
+
+    nodes: int  # nodes the sweep would withdraw
+    nodes_held: int  # nodes of the stream holding MusicBrainz data
+    relationships: int  # artist relationships it would delete or unclaim
+    relationships_held: int  # artist relationships MusicBrainz asserts
+
+
+def _holds_musicbrainz(var: str) -> str:
+    return f"({var}.mb_dump_version IS NOT NULL OR {var}.mbid IS NOT NULL OR {var}.mb_hash IS NOT NULL OR {var}.mb_ambiguous_mbids IS NOT NULL)"
+
+
+async def withdrawal_plan(tx: Any, data_type: str, version: str, *, proven: bool) -> WithdrawalPlan:
+    """Count what the sweep of dump `version` would withdraw from this stream, and what the stream holds.
+
+    The same predicates as the sweep's passes: older stamps, and unstamped data once `proven`.
+    """
+    label = WITHDRAWAL_TARGETS[data_type][0]
+    stale = _node_predicate("n", unstamped=False)
+    if proven:
+        stale = f"({stale} OR ({_node_predicate('n', unstamped=True)}))"
+    result = await tx.run(
+        f"MATCH (n:{label}) WHERE {_holds_musicbrainz('n')} RETURN count(n) AS held, count(CASE WHEN {stale} THEN 1 END) AS stale",
+        version=version,
+    )
+    row = await result.single()
+    nodes, nodes_held = (int(row["stale"]), int(row["held"])) if row else (0, 0)
+    relationships = relationships_held = 0
+    if data_type == "artists":
+        edge_stale = _edge_predicate("r", unstamped=False)
+        if proven:
+            edge_stale = f"({edge_stale} OR ({_edge_predicate('r', unstamped=True)}))"
+        for edge_type in sorted(set(MB_RELATIONSHIP_MAP.values())):
+            result = await tx.run(
+                f"MATCH ()-[r:{edge_type}]->() WHERE r.source = '{RELATIONSHIP_SOURCE}' "
+                f"RETURN count(r) AS held, count(CASE WHEN {edge_stale} THEN 1 END) AS stale",
+                version=version,
+            )
+            row = await result.single()
+            if row:
+                relationships, relationships_held = relationships + int(row["stale"]), relationships_held + int(row["held"])
+    return WithdrawalPlan(nodes, nodes_held, relationships, relationships_held)
+
+
+# ── Applied-record ledger ────────────────────────────────────────────────
+#
+# extraction_complete carries `record_counts`: how many records of each stream the producer sent
+# for the dump. The sweep runs only when this service applied at least that many of them, so
+# records that never reached the handler (a purged queue, the broker's own delivery limit, a
+# producer that failed part-way, records still requeued behind the signal) refuse the sweep rather
+# than have their nodes withdrawn. Every delivery that applies a record marks it, in the same
+# transaction as its write, on one node per (stream, record id) holding the newest dump that
+# applied it, under a label of the stream's own:
+#
+#   (:MusicBrainzEnricherArtistRecord {id}) .version       (Label, ReleaseGroup, Release likewise)
+#
+# A dump's count is the number of the stream's markers carrying its version. The MERGE keeps it
+# exact when a record is applied twice (an ack lost after the commit, a resumed extraction sending a
+# file again) and across restarts, where an in-memory counter would count twice or forget. A record
+# applied again by the next dump updates its marker, so the ledger holds about one marker per
+# current record; markers older than a dump are pruned once its sweep has run.
+#
+# The ledger is a node per record of every dump, about ten million, so it is kept small: the stream
+# is the label, not a property; the only properties are `id` and `version`; the only index is the
+# uniqueness constraint on `id` (created at startup, `RECORD_LEDGER_SCHEMA`) that the MERGE needs.
+# Counting and pruning scan the label instead of a version index, which a full stream does in a few
+# seconds once per dump; a version index measured 68 more bytes per marker on top of 250 (see
+# docs/graph-enrichment.md, "Ledger cost"). The labels are this service's own bookkeeping, not
+# catalog schema.
+
+RECORD_LEDGER_LABELS = {
+    "artists": "MusicBrainzEnricherArtistRecord",
+    "labels": "MusicBrainzEnricherLabelRecord",
+    "release-groups": "MusicBrainzEnricherReleaseGroupRecord",
+    "releases": "MusicBrainzEnricherReleaseRecord",
+}
+RECORD_LEDGER_SCHEMA = tuple(
+    f"CREATE CONSTRAINT musicbrainz_enricher_{stream.replace('-', '_')}_record_id IF NOT EXISTS FOR (m:{label}) REQUIRE m.id IS UNIQUE"
+    for stream, label in RECORD_LEDGER_LABELS.items()
+)
+# Pruning deletes only ledger markers, in larger chunks than the sweep, since each chunk scans the label.
+PRUNE_CHUNK = 10 * WITHDRAWAL_CHUNK
+
+
+def mark_applied_query(data_type: str) -> str:
+    return (
+        "UNWIND $rows AS row "
+        f"MERGE (m:{RECORD_LEDGER_LABELS[data_type]} {{id: row.id}}) "
+        "SET m.version = CASE WHEN m.version IS NULL OR row.version > m.version THEN row.version ELSE m.version END"
+    )
+
+
+def count_applied_query(data_type: str) -> str:
+    return f"MATCH (m:{RECORD_LEDGER_LABELS[data_type]}) WHERE m.version = $version RETURN count(m) AS applied"
+
+
+def prune_applied_query(data_type: str) -> str:
+    return f"MATCH (m:{RECORD_LEDGER_LABELS[data_type]}) WHERE m.version < $version WITH m LIMIT $limit DELETE m RETURN count(*) AS pruned"
+
+
+def applied_rows(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """One ledger row per record id, at the newest dump version among `records`, in id order.
+
+    Id order makes concurrent batches lock their markers in one order. A record with no usable
+    version or no id is never applied (match_keys dead-letters it), so it has no row.
+    """
+    rows: dict[str, dict[str, Any]] = {}
+    for record in records:
+        version, record_id = record_dump_version(record), record.get("id")
+        if version is None or not record_id:
+            continue
+        key = str(record_id)
+        if key not in rows or version > rows[key]["version"]:
+            rows[key] = {"id": key, "version": version}
+    return [rows[key] for key in sorted(rows)]
+
+
+async def mark_applied(tx: Any, data_type: str, records: list[dict[str, Any]]) -> None:
+    """Mark `records` applied, in the caller's write transaction (see the ledger above)."""
+    rows = applied_rows(records)
+    if rows:
+        await tx.run(mark_applied_query(data_type), rows=rows)
+
+
+async def count_applied(tx: Any, data_type: str, version: str) -> int:
+    """How many distinct records of dump `version` this stream has applied."""
+    row = await (await tx.run(count_applied_query(data_type), version=version)).single()
+    return int(row["applied"]) if row else 0
+
+
+async def prune_applied(tx: Any, data_type: str, version: str, *, limit: int = PRUNE_CHUNK) -> tuple[int, int]:
+    """Delete one chunk of the stream's markers older than `version`; return (candidates, deleted)."""
+    row = await (await tx.run(prune_applied_query(data_type), version=version, limit=limit)).single()
+    pruned = int(row["pruned"]) if row else 0
+    return pruned, pruned
 
 
 # ── One-time split of shared memberships ─────────────────────────────────

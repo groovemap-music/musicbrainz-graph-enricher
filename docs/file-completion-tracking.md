@@ -20,18 +20,26 @@ in flight during the grace period.
 
 An `extraction_complete` event is also terminal for the stream. The service:
 
-1. waits until every delivery of the stream that arrived before the event has settled;
+1. waits until every delivery of the stream that arrived before the event has settled, and holds
+   back the stream's records that arrive after it until it is decided;
 2. withdraws what the dump named by `version` no longer asserts: the MusicBrainz properties of
    nodes stamped by an older dump and, for `artists`, relationships stamped by one (see
-   [dump versions and withdrawal](graph-enrichment.md#dump-versions-and-withdrawal));
+   [dump versions and withdrawal](graph-enrichment.md#dump-versions-and-withdrawal)), unless a
+   record of the dump was dead-lettered, fewer of its records were applied than `record_counts`
+   says were sent, or the sweep would withdraw more than `MB_WITHDRAWAL_MAX_SHARE` of the stream;
+   a refused sweep is logged at error level, recorded and reported `unhealthy` (see
+   [when the sweep is refused](graph-enrichment.md#when-the-sweep-is-refused));
 3. records the stream as complete, even if a restart or consumer recovery removed an earlier
    `file_complete` marker, so a completed stream is not reported as permanently stuck; and
 4. schedules cancellation and acknowledges the event.
 
 If the sweep fails, the event is requeued without marking the stream complete, and the sweep runs
-again on redelivery. A `version` that is not a dump version (`YYYYMMDD` or `YYYYMMDD-HHMMSS`)
-skips the sweep with a warning. This service never deletes a node: it creates none, and withdrawal
-removes only its own properties and edges.
+again on redelivery; so is an event that arrives before all of its dump's records were applied,
+up to 3 times, before its sweep is refused. A `version` that is not a dump version (`YYYYMMDD` or
+`YYYYMMDD-HHMMSS`) skips the sweep with a warning, and so does `MB_WITHDRAWAL=false`. This service
+never deletes a catalog node: it creates none, and withdrawal removes only its own properties and
+edges. The only nodes it creates and deletes are its own bookkeeping, `MusicBrainzEnricherState`
+and the per-stream applied-record markers (`MusicBrainzEnricherArtistRecord` and the like).
 
 ```mermaid
 stateDiagram-v2

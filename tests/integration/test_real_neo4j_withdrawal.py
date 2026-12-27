@@ -20,6 +20,7 @@ from neo4j import AsyncDriver, AsyncGraphDatabase
 
 import brainzgraphinator.brainzgraphinator as service
 from tests.discogs_memberships import discogs_artist, discogs_write_artists
+from tests.integration import sent_records
 
 
 pytestmark = pytest.mark.integration
@@ -58,6 +59,9 @@ async def neo4j_driver() -> AsyncDriver:
     )
     await driver.verify_connectivity()
     await run(driver, "MATCH (n) DETACH DELETE n")
+    sent_records.reset()
+    with patch.object(service, "graph", driver):
+        await service.ensure_record_ledger()
     for label in ("Artist", "Label", "Master", "Release", "Medium"):
         await run(driver, f"CREATE CONSTRAINT {label.lower()}_id IF NOT EXISTS FOR (n:{label}) REQUIRE n.id IS UNIQUE")
     await run(driver, "CREATE CONSTRAINT family_name IF NOT EXISTS FOR (n:MediaFamily) REQUIRE n.name IS UNIQUE")
@@ -75,6 +79,7 @@ def batched(request: pytest.FixtureRequest) -> bool:
 
 
 async def deliver(driver: AsyncDriver, batched: bool, data_type: str, *bodies: dict[str, Any]) -> list[Any]:
+    sent_records.record_sent(data_type, *bodies)
     with (
         patch.object(service, "shutdown_requested", False),
         patch.object(service, "graph", driver),
@@ -86,7 +91,7 @@ async def deliver(driver: AsyncDriver, batched: bool, data_type: str, *bodies: d
 
 
 async def complete(driver: AsyncDriver, data_type: str, version: str) -> None:
-    await deliver(driver, True, data_type, {"type": "extraction_complete", "version": version})
+    await deliver(driver, True, data_type, sent_records.extraction_complete(data_type, version))
 
 
 def artist(mbid: str, discogs_id: str | None, version: str, **extra: Any) -> dict[str, Any]:
@@ -440,7 +445,9 @@ class Rejectable(Delivery):
 def restart() -> None:
     """A fresh process against the same database: every in-memory trace of the violation is gone."""
     service.contract_violations = dict.fromkeys(service.MUSICBRAINZ_DATA_TYPES, 0)
+    service.dead_lettered = dict.fromkeys(service.MUSICBRAINZ_DATA_TYPES, 0)
     service.contract_blocked_streams = set()
+    service.withdrawal_blocks = {}
     service._violation_persisted = set()
     service._pending_violations = {}
     service._contract_state_lock = None
