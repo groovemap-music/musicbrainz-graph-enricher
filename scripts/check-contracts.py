@@ -1,6 +1,7 @@
 """Verify promoted contracts, generated binding, and immutable dependency pins."""
 
 import json
+import re
 import tomllib
 from hashlib import sha256
 from pathlib import Path
@@ -95,3 +96,40 @@ for entity in entities:
     if absent:
         raise SystemExit(f"ERROR {fixture_path.relative_to(ROOT)} lacks match keys: {', '.join(absent)}")
     assert digest(fixture_path) == catalog_source["match_keys"]["fixtures_sha256"][entity], f"{fixture_path}: not the recorded fixture"
+
+
+# The Discogs enricher's MEMBER_OF statements, pinned at a commit (scripts/pin-discogs-memberships.py).
+# This service's withdrawal and startup split rely on the rules below; a re-pin that breaks one
+# fails here, so the rules here change with it (docs/graph-enrichment.md, "Memberships Discogs
+# also asserts"). The integration tests run these exact statements.
+discogs_dir = ROOT / "contracts/discogs-memberships/v1"
+discogs_source = json.loads((discogs_dir / "source.json").read_text())
+discogs = json.loads((discogs_dir / "contract.json").read_text())
+assert digest(discogs_dir / "contract.json") == discogs_source["contract_sha256"]
+assert discogs["contract"] == "groovemap.discogs-graph-enricher.memberships"
+assert discogs["version"] == 1
+assert discogs_source["producer_repository"] == "https://github.com/groovemap-music/discogs-graph-enricher"
+assert re.fullmatch(r"[0-9a-f]{40}", discogs_source["producer_commit"]), "the Discogs statements must be pinned to a full commit id"
+assert discogs["order"] == ["prune_members", "prune_groups", "merge_members", "merge_groups"]
+assert sorted(discogs["statements"]) == sorted(discogs["order"])
+
+
+def cypher_of(name: str) -> str:
+    """A pinned statement with its whitespace collapsed, for the rule checks."""
+    return " ".join(discogs["statements"][name]["cypher"].split())
+
+
+for name, pattern in (("merge_members", "MERGE (m)-[r:MEMBER_OF]->(a)"), ("merge_groups", "MERGE (a)-[r:MEMBER_OF]->(g)")):
+    merge = cypher_of(name)
+    # No provenance in the pattern: it matches a MusicBrainz edge too, and confirms it by removing the mark.
+    assert f"{pattern} REMOVE r.mb_created" in merge, f"{name}: the Discogs MERGE no longer removes mb_created from what it matches"
+    assert "source" not in merge, f"{name}: the Discogs MERGE now reads or writes source; revisit SHARED_EDGE_TYPES"
+for name in ("prune_members", "prune_groups"):
+    prune = cypher_of(name)
+    assert "WHERE NOT t.id IN record.keep" in prune, f"{name}: the prune no longer covers only what the record stopped listing"
+    assert "FOREACH (_ IN CASE WHEN rel.source = 'musicbrainz' THEN [1] ELSE [] END | SET rel.mb_created = true)" in prune, (
+        f"{name}: the prune no longer hands a MusicBrainz edge back with mb_created"
+    )
+    assert prune.endswith("WITH rel WHERE coalesce(rel.source, '') <> 'musicbrainz' DELETE rel"), (
+        f"{name}: the prune no longer deletes every edge without source 'musicbrainz' (the split's unattributed edges)"
+    )

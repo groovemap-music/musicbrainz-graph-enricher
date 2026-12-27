@@ -3,6 +3,19 @@
 All notable changes to this repository will be recorded here by Commitizen from
 Conventional Commits.
 
+## Unreleased
+
+### Release notes
+
+#### Breaking changes
+
+- **No MusicBrainz relationship touches an ambiguous artist.** When one dump gives one Discogs id to two MusicBrainz entities, every MusicBrainz relationship of that dump (or an older one) with the node at either end is now retracted, whichever artist's record asserted it, and no later one of that dump is written. v0.7.0 retracted only the edges the ambiguous artist's own records asserted, so another artist's relation could still attach to a node the service had refused to identify. Skipped writes count as `relationships_skipped_ambiguous`, a new health counter. The edges come back once a newer dump links the node. A relationship write now also locks both artists before it reads whether either is ambiguous. See [one Discogs id, two MusicBrainz entities](docs/graph-enrichment.md#one-discogs-id-two-musicbrainz-entities).
+- **The startup split marks what it cannot attribute.** The v0.7.0 split turned every combined membership into a MusicBrainz edge plus a plain edge that read as Discogs', including memberships only MusicBrainz ever asserted, and that plain edge outlived MusicBrainz's withdrawal. The plain edge now carries `mb_created: true`: unattributed until the Discogs enricher next writes either artist, when its MERGE removes the mark (Discogs lists the membership) or its prune deletes the edge (it does not). Readers that count Discogs memberships should leave out a `MEMBER_OF` with no `source` that carries `mb_created`. A routine Discogs load does not clear the marks, because the Discogs enricher skips unchanged records; a load that re-projects every artist does. Upgrading `discogs-graph-enricher` from a release before v0.11.0 gives one such load: let this service start (and split) first. A graph whose Discogs re-projection already ran before the split keeps its marks until Discogs edits those artists or raises its `PROJECTION_VERSION`. A graph v0.7.0 already split has no marks, and nothing tells its plain edges from Discogs' own; the same Discogs re-projection still deletes the ones Discogs does not list. See [startup split](docs/graph-enrichment.md#startup-split).
+
+#### Other changes
+
+- The Discogs enricher's `MEMBER_OF` merge and prune statements are pinned from `discogs-graph-enricher` at `0cb30ca9daefa43e85d810d72a442105610e233e` in `contracts/discogs-memberships/v1`. `just contract-check` fails if a re-pin drops a rule this service's withdrawal relies on, and the integration tests run the pinned statements instead of a hand-written stand-in. `scripts/pin-discogs-memberships.py` moves the pin.
+
 ## v0.7.0 (2026-12-25)
 
 ### Release notes

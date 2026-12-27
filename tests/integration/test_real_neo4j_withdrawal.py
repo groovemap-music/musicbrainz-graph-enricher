@@ -19,6 +19,7 @@ from meteorjson import dumps
 from neo4j import AsyncDriver, AsyncGraphDatabase
 
 import brainzgraphinator.brainzgraphinator as service
+from tests.discogs_memberships import discogs_artist, discogs_write_artists
 
 
 pytestmark = pytest.mark.integration
@@ -152,9 +153,15 @@ async def test_a_removed_relation_is_deleted_and_an_unchanged_one_kept(neo4j_dri
 
 
 MEMBER = {"type": "member of band", "target_type": "artist", "target_discogs_artist_id": "2", "direction": "forward"}
-# What the Discogs enricher writes and re-asserts: a MEMBER_OF MERGE with no `source` in the
-# pattern, which removes `mb_created` from every edge it matches (discogs-graph-enricher q4v3).
-DISCOGS_MEMBERSHIP = "MATCH (a:Artist {id: '1'}), (b:Artist {id: '2'}) MERGE (a)-[r:MEMBER_OF]->(b) REMOVE r.mb_created"
+
+
+async def discogs_lists_the_membership(driver: AsyncDriver) -> None:
+    """Discogs writes artist 2 with artist 1 among its members, with its pinned statements.
+
+    Its MERGE has no `source` in the pattern, so it matches every MEMBER_OF from 1 to 2 and
+    removes `mb_created` from each (contracts/discogs-memberships).
+    """
+    await discogs_write_artists(driver, discogs_artist("2", members=("1",)))
 
 
 async def memberships(driver: AsyncDriver) -> list[dict[str, Any]]:
@@ -167,7 +174,7 @@ async def memberships(driver: AsyncDriver) -> list[dict[str, Any]]:
 async def test_a_discogs_membership_is_never_taken_over(neo4j_driver: AsyncDriver, batched: bool) -> None:
     # Evidence (F4): with a Discogs edge in place, the MusicBrainz event updated it (created 0,
     # updated 1) and relabelled it `source: 'musicbrainz'`.
-    await run(neo4j_driver, "MATCH (a:Artist {id: '1'}), (b:Artist {id: '2'}) CREATE (a)-[:MEMBER_OF]->(b)")  # Discogs' own edge
+    await discogs_lists_the_membership(neo4j_driver)  # Discogs' own edge
     created = service.enrichment_stats["relationships_created"]
     updated = service.enrichment_stats["relationships_updated"]
 
@@ -190,7 +197,7 @@ async def test_a_discogs_membership_is_never_taken_over(neo4j_driver: AsyncDrive
 @pytest.mark.asyncio
 async def test_a_membership_discogs_took_over_only_loses_the_musicbrainz_claim(neo4j_driver: AsyncDriver, batched: bool) -> None:
     await deliver(neo4j_driver, batched, "artists", artist("mbid-A", "1", OLD, relations=[MEMBER]))
-    await run(neo4j_driver, DISCOGS_MEMBERSHIP)  # Discogs' MERGE matches the MusicBrainz edge
+    await discogs_lists_the_membership(neo4j_driver)  # Discogs' MERGE matches the MusicBrainz edge
     assert await memberships(neo4j_driver) == [{"source": "musicbrainz", "mb_dump_version": OLD, "mb_owners": ["1"]}]
 
     await deliver(neo4j_driver, batched, "artists", artist("mbid-A", "1", NEW))
@@ -201,9 +208,9 @@ async def test_a_membership_discogs_took_over_only_loses_the_musicbrainz_claim(n
 
 @pytest.mark.asyncio
 async def test_a_musicbrainz_membership_beside_a_discogs_one_is_deleted_whatever_its_mark(neo4j_driver: AsyncDriver, batched: bool) -> None:
-    await run(neo4j_driver, DISCOGS_MEMBERSHIP)
+    await discogs_lists_the_membership(neo4j_driver)
     await deliver(neo4j_driver, batched, "artists", artist("mbid-A", "1", OLD, relations=[MEMBER]))
-    await run(neo4j_driver, DISCOGS_MEMBERSHIP)  # a Discogs re-import matches both edges and strips the mark
+    await discogs_lists_the_membership(neo4j_driver)  # a Discogs re-import matches both edges and strips the mark
     assert await memberships(neo4j_driver) == [{}, {"source": "musicbrainz", "mb_dump_version": OLD, "mb_owners": ["1"]}]
 
     await deliver(neo4j_driver, batched, "artists", artist("mbid-A", "1", NEW))
@@ -235,15 +242,18 @@ async def test_the_startup_split_gives_a_taken_over_discogs_membership_back(neo4
 
     assert await split(neo4j_driver) == 1
 
-    expected = [{}, {"source": "musicbrainz", "mb_created": True, "mb_dump_version": OLD, "mb_owners": ["1"]}]
+    # The edge given back to Discogs is marked unattributed: the split cannot tell whether Discogs asserts it.
+    expected = [{"mb_created": True}, {"source": "musicbrainz", "mb_created": True, "mb_dump_version": OLD, "mb_owners": ["1"]}]
     assert await memberships(neo4j_driver) == expected
     assert await run(neo4j_driver, "MATCH ()-[r:TAUGHT]->() RETURN properties(r) AS p") == [{"p": {"source": "musicbrainz", "mb_dump_version": OLD}}]
     assert await split(neo4j_driver) == 0  # idempotent
     assert await memberships(neo4j_driver) == expected
 
-    # From here on the two catalogs' assertions are separate edges.
+    # From here on the two catalogs' assertions are separate edges. Discogs lists the membership,
+    # and its MERGE confirms the edge given back.
+    await discogs_lists_the_membership(neo4j_driver)
     await deliver(neo4j_driver, True, "artists", artist("mbid-A", "1", NEW, relations=[MEMBER]))
-    assert await memberships(neo4j_driver) == [{}, {**expected[1], "mb_dump_version": NEW}]
+    assert await memberships(neo4j_driver) == [{}, {"source": "musicbrainz", "mb_dump_version": NEW, "mb_owners": ["1"]}]
     await deliver(neo4j_driver, True, "artists", artist("mbid-A", "1", NEWER))
     await complete(neo4j_driver, "artists", NEWER)
     assert await memberships(neo4j_driver) == [{}]
@@ -261,7 +271,95 @@ async def test_the_startup_split_runs_in_chunks(neo4j_driver: AsyncDriver) -> No
         assert await split(neo4j_driver) == 5
 
     rows = await run(neo4j_driver, "MATCH ()-[r:MEMBER_OF]->() RETURN r.source AS source, r.mb_created AS created, count(*) AS n ORDER BY source")
-    assert rows == [{"source": "musicbrainz", "created": True, "n": 5}, {"source": None, "created": None, "n": 5}]
+    assert rows == [{"source": "musicbrainz", "created": True, "n": 5}, {"source": None, "created": True, "n": 5}]
+
+
+LEGACY_MEMBERSHIP = (
+    "MATCH (a:Artist {id: $a}), (b:Artist {id: $b}) CREATE (a)-[:MEMBER_OF {source: 'musicbrainz', mb_dump_version: $version, mb_owners: [$a]}]->(b)"
+)
+
+
+async def all_memberships(driver: AsyncDriver) -> list[tuple[str, str, dict[str, Any]]]:
+    rows = await run(driver, "MATCH (a:Artist)-[r:MEMBER_OF]->(b:Artist) RETURN a.id AS a, b.id AS b, properties(r) AS p")
+    return sorted(((row["a"], row["b"], row["p"]) for row in rows), key=lambda edge: (edge[0], edge[1], "source" in edge[2]))
+
+
+@pytest.mark.asyncio
+async def test_after_the_split_and_a_discogs_reprojection_no_membership_is_left_that_neither_catalog_asserts(
+    neo4j_driver: AsyncDriver, batched: bool
+) -> None:
+    # Re-judge F4: the split turned a membership only MusicBrainz asserted into an edge that
+    # looked like Discogs', and it outlived MusicBrainz's own withdrawal.
+    await run(neo4j_driver, "CREATE (:Artist {id: '3', name: 'three'}), (:Artist {id: '4', name: 'four'})")
+    await run(neo4j_driver, LEGACY_MEMBERSHIP, a="1", b="2", version=OLD)  # only MusicBrainz ever asserted it
+    await run(neo4j_driver, LEGACY_MEMBERSHIP, a="3", b="4", version=OLD)  # a Discogs membership the old MERGE took over
+
+    assert await split(neo4j_driver) == 2
+
+    unattributed = {"mb_created": True}
+    mb_old = {"source": "musicbrainz", "mb_created": True, "mb_dump_version": OLD}
+    # Until Discogs writes either artist again, the split cannot attribute either edge it gave back.
+    assert await all_memberships(neo4j_driver) == [
+        ("1", "2", unattributed),
+        ("1", "2", {**mb_old, "mb_owners": ["1"]}),
+        ("3", "4", unattributed),
+        ("3", "4", {**mb_old, "mb_owners": ["3"]}),
+    ]
+
+    # A Discogs load that re-projects every artist, with the pinned statements. Discogs lists 3 in
+    # 4 (from both ends) and no membership between 1 and 2.
+    await discogs_write_artists(
+        neo4j_driver,
+        discogs_artist("1"),
+        discogs_artist("2"),
+        discogs_artist("3", groups=("4",)),
+        discogs_artist("4", members=("3",)),
+    )
+
+    # Its prune deleted the edge it does not list; its MERGE confirmed the one it does (and, as it
+    # matches every MEMBER_OF between the two, took the mark off the MusicBrainz edge beside it).
+    assert await all_memberships(neo4j_driver) == [
+        ("1", "2", {**mb_old, "mb_owners": ["1"]}),
+        ("3", "4", {}),
+        ("3", "4", {"source": "musicbrainz", "mb_dump_version": OLD, "mb_owners": ["3"]}),
+    ]
+
+    # MusicBrainz no longer has either membership: what is left is exactly what Discogs asserts.
+    await deliver(neo4j_driver, batched, "artists", artist("mbid-A", "1", NEW), artist("mbid-C", "3", NEW))
+    await complete(neo4j_driver, "artists", NEW)
+
+    assert await all_memberships(neo4j_driver) == [("3", "4", {})]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("musicbrainz_mark", [True, False], ids=["mb-edge-marked", "mb-edge-unmarked"])
+async def test_an_unattributed_edge_does_not_change_the_withdrawal_of_the_musicbrainz_edge_beside_it(
+    neo4j_driver: AsyncDriver, batched: bool, musicbrainz_mark: bool
+) -> None:
+    await run(neo4j_driver, LEGACY_MEMBERSHIP, a="1", b="2", version=OLD)
+    assert await split(neo4j_driver) == 1
+    # MusicBrainz asserts the membership again, before Discogs wrote either artist.
+    await deliver(neo4j_driver, batched, "artists", artist("mbid-A", "1", NEW, relations=[MEMBER]))
+    assert await memberships(neo4j_driver) == [
+        {"mb_created": True},
+        {"source": "musicbrainz", "mb_created": True, "mb_dump_version": NEW, "mb_owners": ["1"]},
+    ]
+    if not musicbrainz_mark:
+        # Beside a source-less edge, the MusicBrainz edge is deleted whatever its own mark says: the
+        # unattributed edge must count as that edge, or this one would only be unclaimed.
+        await run(neo4j_driver, "MATCH ()-[r:MEMBER_OF {source: 'musicbrainz'}]->() REMOVE r.mb_created")
+
+    await deliver(neo4j_driver, batched, "artists", artist("mbid-A", "1", NEWER))
+    await complete(neo4j_driver, "artists", NEWER)
+
+    # The MusicBrainz edge is deleted, not unclaimed, and the sweep leaves the marked edge as it
+    # was: still there, still reading as unattributed until Discogs writes 1 or 2.
+    assert await memberships(neo4j_driver) == [{"mb_created": True}]
+    assert service.enrichment_stats["relationships_withdrawn"] >= 1
+
+    # The next Discogs write of artist 2, which does not list 1, deletes it.
+    await discogs_write_artists(neo4j_driver, discogs_artist("2"))
+    assert await memberships(neo4j_driver) == []
 
 
 @pytest.mark.asyncio

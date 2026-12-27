@@ -2,8 +2,8 @@
 
 Nothing upstream makes the Discogs id unique, so one dump can resolve a person and their project
 to the same Discogs artist. The graph must come out the same whatever order, and however batched,
-their records arrive in: no MBID on the node, both MBIDs recorded as ambiguous, none of the
-relationships only their own records asserted, and no self-loop. The decision is taken inside
+their records arrive in: no MBID on the node, both MBIDs recorded as ambiguous, no MusicBrainz
+relationship touching it (whichever artist's record asserted it), and no self-loop. The decision is taken inside
 Cypher (stamp comparisons, the ambiguity statement, edge owners), so only a real Neo4j shows it.
 """
 
@@ -22,6 +22,7 @@ from meteorjson import dumps
 from neo4j import AsyncDriver, AsyncGraphDatabase
 
 import brainzgraphinator.brainzgraphinator as service
+from tests.discogs_memberships import discogs_artist, discogs_write_artists
 
 
 pytestmark = pytest.mark.integration
@@ -135,7 +136,6 @@ async def graph_state(driver: AsyncDriver) -> dict[str, Any]:
 
 
 EXPECTED_SEVEN = {"mb_ambiguous_mbids": ["mbid-PERSON", "mbid-PROJECT"], "mb_dump_version": NEW}
-EXPECTED_MEMBERSHIP = {"source": "musicbrainz", "mb_owners": ["8"], "mb_dump_version": NEW, "mb_created": True}
 
 
 @pytest.mark.asyncio
@@ -156,8 +156,9 @@ async def test_two_mbids_on_one_discogs_id_link_neither_in_any_order(
     assert state["nodes"]["7"] == EXPECTED_SEVEN
     assert state["nodes"]["8"]["mbid"] == "mbid-BAND"
     assert state["nodes"]["9"] == {}
-    # Only the membership Discogs 8's own record asserts survives; nothing loops on 7.
-    assert state["edges"] == {("7", "MEMBER_OF", "8"): EXPECTED_MEMBERSHIP}
+    # Re-judge F3: not even the membership Discogs 8's own record asserts survives, as 7 does not
+    # say which of the two entities 8's member is; nothing loops on 7.
+    assert state["edges"] == {}
     assert service.enrichment_stats["entities_skipped_ambiguous_match"] > before
 
 
@@ -208,3 +209,81 @@ async def test_labels_link_neither_too(neo4j_driver: AsyncDriver, batched: bool)
 
     rows = await run(neo4j_driver, "MATCH (l:Label {id: 'l1'}) RETURN l.mbid AS mbid, l.mb_label_code AS code, l.mb_ambiguous_mbids AS mbids")
     assert rows == [{"mbid": None, "code": None, "mbids": ["mbid-L1", "mbid-L2"]}]
+
+
+# Two MusicBrainz entities on Discogs 7, neither with relations of its own, and a third artist on
+# Discogs 9 whose record says it taught the entity it links through Discogs 7.
+X = {"id": "mbid-X", "discogs_artist_id": "7", "type": "Person", "relations": []}
+Y = {"id": "mbid-Y", "discogs_artist_id": "7", "type": "Group", "relations": []}
+TEACHER = {
+    "id": "mbid-C",
+    "discogs_artist_id": "9",
+    "type": "Person",
+    "relations": [{"type": "teacher", "target_type": "artist", "target_discogs_artist_id": "7", "direction": "forward"}],
+}
+NEWER = "20270101"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("order", list(itertools.permutations([X, Y, TEACHER])), ids=lambda order: "-".join(r["id"][5:] for r in order))
+@pytest.mark.parametrize("grouping", ["one-flush", "one-each"])
+async def test_no_relation_is_written_to_an_ambiguous_node_in_any_order(
+    neo4j_driver: AsyncDriver, batched: bool, order: tuple[dict[str, Any], ...], grouping: str
+) -> None:
+    # Re-judge F3: C taught 7 was written although 7 was refused as ambiguous in the same dump.
+    skipped = service.enrichment_stats["relationships_skipped_ambiguous"]
+    if grouping == "one-flush":
+        await deliver(neo4j_driver, batched, "artists", *at(NEW, *order))
+    else:
+        for record in at(NEW, *order):
+            await deliver(neo4j_driver, batched, "artists", record)
+
+    state = await graph_state(neo4j_driver)
+    assert state["nodes"]["7"] == {"mb_ambiguous_mbids": ["mbid-X", "mbid-Y"], "mb_dump_version": NEW}
+    assert state["nodes"]["9"]["mbid"] == "mbid-C"
+    assert state["edges"] == {}
+    # Written before 7 was found ambiguous, it was retracted; after, it was skipped and counted. One
+    # flush refuses 7 before it writes any relation; per message, each record is its own transaction.
+    teacher_last = (batched and grouping == "one-flush") or order[-1] is TEACHER
+    assert (service.enrichment_stats["relationships_skipped_ambiguous"] > skipped) is teacher_last
+
+    # The next dump has only X on 7. The teacher's record is unchanged, and arrives first, while 7
+    # is still ambiguous for the older dump: its relation is written all the same.
+    for record in at(NEWER, TEACHER, X):
+        await deliver(neo4j_driver, batched, "artists", record)
+    await deliver(neo4j_driver, True, "artists", {"type": "extraction_complete", "version": NEWER})
+
+    state = await graph_state(neo4j_driver)
+    assert state["nodes"]["7"]["mbid"] == "mbid-X"
+    assert state["edges"] == {("9", "TAUGHT", "7"): {"source": "musicbrainz", "mb_created": True, "mb_dump_version": NEWER, "mb_owners": ["9"]}}
+
+
+@pytest.mark.asyncio
+async def test_an_edge_an_earlier_dump_wrote_goes_when_its_endpoint_becomes_ambiguous(neo4j_driver: AsyncDriver, batched: bool) -> None:
+    await deliver(neo4j_driver, batched, "artists", *at(OLD, X, TEACHER))
+    assert set((await graph_state(neo4j_driver))["edges"]) == {("9", "TAUGHT", "7")}
+
+    # The new dump brings a second entity for 7 before the teacher's record: the old edge is not
+    # left for the sweep to judge at the end of the dump, it goes now.
+    await deliver(neo4j_driver, batched, "artists", *at(NEW, X, Y))
+    assert (await graph_state(neo4j_driver))["edges"] == {}
+
+    # The teacher's unchanged record, later in the same dump, does not bring it back.
+    await deliver(neo4j_driver, batched, "artists", *at(NEW, TEACHER))
+    assert (await graph_state(neo4j_driver))["edges"] == {}
+
+
+@pytest.mark.asyncio
+async def test_a_shared_membership_on_an_ambiguous_node_keeps_only_the_discogs_assertion(neo4j_driver: AsyncDriver, batched: bool) -> None:
+    # Discogs and MusicBrainz hold the membership 9 -> 7 in one edge (Discogs took it over).
+    member = {**TEACHER, "relations": [{"type": "member of band", "target_type": "artist", "target_discogs_artist_id": "7", "direction": "forward"}]}
+    await deliver(neo4j_driver, batched, "artists", *at(OLD, X, member))
+    await discogs_write_artists(neo4j_driver, discogs_artist("7", members=("9",)))  # its MERGE matches the MusicBrainz edge
+    assert (await graph_state(neo4j_driver))["edges"] == {
+        ("9", "MEMBER_OF", "7"): {"source": "musicbrainz", "mb_dump_version": OLD, "mb_owners": ["9"]}
+    }
+
+    await deliver(neo4j_driver, batched, "artists", *at(NEW, X, Y))
+
+    # The MusicBrainz claim goes; the edge stays as Discogs'.
+    assert (await graph_state(neo4j_driver))["edges"] == {("9", "MEMBER_OF", "7"): {}}

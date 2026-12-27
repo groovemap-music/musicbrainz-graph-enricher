@@ -37,6 +37,7 @@ from neo4j import AsyncDriver, AsyncGraphDatabase
 
 import brainzgraphinator.brainzgraphinator as service
 from brainzgraphinator._projections import MB_RELATIONSHIP_MAP
+from tests.discogs_memberships import discogs_artist, discogs_write_artists
 
 
 pytestmark = pytest.mark.integration
@@ -387,11 +388,12 @@ async def test_another_catalogs_edge_of_any_type_is_never_taken_over(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("order", list(itertools.permutations(["PERSON", "PROJECT"])), ids="-".join)
 @pytest.mark.parametrize("grouping", ["one-flush", "one-each"])
-async def test_an_ambiguous_artist_retracts_only_its_own_edge_beside_a_discogs_membership(
+async def test_an_ambiguous_artist_retracts_its_edges_and_leaves_a_discogs_membership_beside_them(
     neo4j_driver: AsyncDriver, batched: bool, order: tuple[str, str], grouping: str
 ) -> None:
-    # Discogs already holds Discogs 7's membership of 8; two MusicBrainz entities then claim 7.
-    await run(neo4j_driver, "MATCH (a:Artist {id: '7'}), (b:Artist {id: '8'}) CREATE (a)-[:MEMBER_OF]->(b)")
+    # Discogs already holds Discogs 7's membership of 8 (its pinned statements, writing 8 with
+    # member 7); two MusicBrainz entities then claim 7.
+    await discogs_write_artists(neo4j_driver, discogs_artist("8", members=("7",)))
     claims = {
         "PERSON": artist("mbid-PERSON", "7", NEW, relation("member of band", "8")),
         "PROJECT": artist("mbid-PROJECT", "7", NEW, relation("founder", "8"), type="Group"),
