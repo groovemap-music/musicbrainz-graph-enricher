@@ -94,6 +94,10 @@ SETTINGS: tuple[Setting, ...] = (
 # Settings read where they are used, not validated here. Listed so ``--help`` shows every one.
 OTHER_SETTINGS: tuple[Setting, ...] = (
     Setting("NEO4J_PORT", "Port for a bare NEO4J_HOST; ignored when the host is a full URI", "7687"),
+    Setting("NEO4J_TLS_ENABLED", "true/1/yes/on encrypts Bolt; false/0/no/off keeps plaintext; any other value stops start-up", "false"),
+    Setting(
+        "NEO4J_TLS_VERIFY", "With TLS on, false/0/no/off skips the certificate check; true/1/yes/on checks it; any other value stops start-up", "true"
+    ),
     Setting("RABBITMQ_HOST", "RabbitMQ host", "rabbitmq"),
     Setting("RABBITMQ_PORT", "RabbitMQ port", "5672"),
     Setting("RABBITMQ_USERNAME", "RabbitMQ user; RABBITMQ_USERNAME_FILE reads it from a file", "groovemap"),

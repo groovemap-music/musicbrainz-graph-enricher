@@ -146,6 +146,38 @@ def test_neo4j_unreachable_exits_1(monkeypatch: pytest.MonkeyPatch, startup_harn
     startup_harness.assert_called_once()
 
 
+@pytest.mark.parametrize("name", ["NEO4J_TLS_ENABLED", "NEO4J_TLS_VERIFY"])
+def test_an_unrecognised_neo4j_tls_value_stops_startup_before_any_connection(monkeypatch: pytest.MonkeyPatch, name: str) -> None:
+    """The runtime used to ignore a value such as `enable` and leave Bolt in plaintext; it now refuses it."""
+    for key, value in REQUIRED_ENV.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setenv("NEO4J_TLS_ENABLED", "true" if name == "NEO4J_TLS_VERIFY" else "enable")
+    monkeypatch.setenv("NEO4J_TLS_VERIFY", "tru" if name == "NEO4J_TLS_VERIFY" else "true")
+    with (
+        patch.object(service, "AsyncResilientNeo4jDriver") as driver,
+        pytest.raises(ValueError, match=name),
+    ):
+        service.cli()
+    driver.assert_not_called()
+
+
+def test_neo4j_tls_on_now_encrypts_bolt(monkeypatch: pytest.MonkeyPatch) -> None:
+    """`NEO4J_TLS_ENABLED=on` used to be ignored; the driver is now built encrypted, verifying the certificate."""
+    for key, value in REQUIRED_ENV.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setenv("NEO4J_TLS_ENABLED", "on")
+    monkeypatch.delenv("NEO4J_TLS_VERIFY", raising=False)
+    session = MagicMock()
+    session.__aenter__ = AsyncMock(side_effect=OSError("neo4j down"))
+    session.__aexit__ = AsyncMock(return_value=None)
+    driver = MagicMock()
+    driver.session.return_value = session
+    with patch.object(service, "AsyncResilientNeo4jDriver", return_value=driver) as build:
+        assert _run_cli() == 1
+    assert build.call_args.kwargs["encrypted"] is True
+    assert type(build.call_args.kwargs["trusted_certificates"]).__name__ == "TrustSystemCAs"
+
+
 def _healthy_config_and_neo4j() -> tuple[MagicMock, Any]:
     return config_double(), neo4j_driver(session=neo4j_session(health_record={"test": 1}, transaction=neo4j_transaction()))
 

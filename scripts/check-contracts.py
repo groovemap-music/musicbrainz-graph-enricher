@@ -43,7 +43,11 @@ consumer_runtime = json.loads((ROOT / "contracts/persistence/v1/consumer-runtime
 assert consumer_runtime["consumer"] == "musicbrainz-graph-enricher"
 assert consumer_runtime["producer_compatibility_sha256"] == persistence_source["contract_sha256"]
 assert consumer_runtime["application_runtime"]["package"] == "groovemap-runtime"
-assert consumer_runtime["application_runtime"]["tested_version"] == compatibility["application_runtime"]["tested_version"]
+# The producer contract records the runtime it was written against; this service's own promotion is the
+# version its dependency line pins, which must be the release the source rev builds.
+dependency_pins = [line for line in pyproject["project"]["dependencies"] if line.startswith("groovemap-runtime")]
+assert len(dependency_pins) == 1
+assert dependency_pins[0].endswith(f"=={consumer_runtime['application_runtime']['tested_version']}")
 assert runtime_source["rev"] == consumer_runtime["application_runtime"]["tested_commit"]
 assert integration["contract"] == "groovemap.musicbrainz-graph-enricher.integration-testing"
 assert integration["version"] == 1

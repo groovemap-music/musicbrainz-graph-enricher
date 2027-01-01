@@ -147,6 +147,13 @@ Every setting is validated before the `STARTUP_DELAY` wait, and every problem is
 | `LOG_FILE_MAX_BYTES` | `104857600` (100 MiB) | Size cap for the log file before it rotates; read by the pinned `groovemap-runtime` at handler-construction time |
 | `LOG_FILE_BACKUP_COUNT` | `5` | Number of rotated log backups retained alongside the active file |
 
+Neo4j transport security (read by the pinned `groovemap-runtime` when the driver is built, so a bad value stops start-up with a `ValueError` before any connection):
+
+| Variable | Default | Purpose |
+| --- | ---: | --- |
+| `NEO4J_TLS_ENABLED` | `false` | Encrypts Bolt. Accepts `true`, `1`, `yes`, `on` (turns TLS on) or `false`, `0`, `no`, `off`, case-insensitive; unset or blank means off. Any other value, such as `enable` or `y`, stops the service at start-up |
+| `NEO4J_TLS_VERIFY` | `true` | With TLS on, checks the server certificate against the system CAs. Accepts the same values; `false` encrypts without verifying the server's identity. Any other value stops the service at start-up |
+
 Write batching and replays (all read once at startup):
 
 | Variable | Default | Purpose |

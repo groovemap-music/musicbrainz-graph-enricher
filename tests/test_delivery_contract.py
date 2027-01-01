@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import re
+import tomllib
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -18,7 +20,7 @@ import brainzgraphinator.brainzgraphinator as service
 from tests.neo4j_doubles import neo4j_transaction
 
 
-RUNTIME_REVISION = "a81314453ac6d72870d415567d0fac330e5a9278"
+RUNTIME_REVISION = "a7d41d06190426cb0394cc72a5a48cb9ae63c73f"
 ROOT = Path(__file__).parent.parent
 
 
@@ -336,3 +338,47 @@ def test_manifest_and_lock_pin_the_same_reviewed_runtime_revision() -> None:
     assert manifest_pin is not None
     assert manifest_pin.group(1) == RUNTIME_REVISION
     assert lock_pins == {RUNTIME_REVISION}
+
+
+def test_dependency_line_source_rev_contract_and_lock_name_one_runtime_release() -> None:
+    """The image build refuses a dependency line that disagrees with the source rev, and `just check` builds no image."""
+    pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text())
+    lock = tomllib.loads((ROOT / "uv.lock").read_text())
+    consumer = json.loads((ROOT / "contracts/persistence/v1/consumer-runtime.json").read_text())["application_runtime"]
+    (line,) = [line for line in pyproject["project"]["dependencies"] if line.startswith("groovemap-runtime")]
+    version = re.fullmatch(r"groovemap-runtime\[[a-z0-9,]+\]==(\d+\.\d+\.\d+)", line)
+    (locked,) = [package for package in lock["package"] if package["name"] == "groovemap-runtime"]
+
+    assert version is not None
+    assert version.group(1) == consumer["tested_version"] == locked["version"]
+    assert pyproject["tool"]["uv"]["sources"]["groovemap-runtime"]["rev"] == consumer["tested_commit"] == RUNTIME_REVISION
+    assert locked["source"]["git"].endswith(f"?rev={RUNTIME_REVISION}#{RUNTIME_REVISION}")
+
+
+@pytest.mark.asyncio
+async def test_a_long_outage_settles_every_delivery_however_many_fail_in_a_row(sample_artist_record: dict[str, Any]) -> None:
+    """The shared backoff used to overflow at the 1025th consecutive failure and leave that delivery unsettled.
+
+    Every delivery goes through the service's own handler and the production `OutageBackoff`, with only
+    the sleep stubbed. Each must be requeued, and the wait must stay at the cap once it is reached.
+    """
+    backoff = OutageBackoff(service.SERVICE_NAME)
+    sleeps: list[float] = []
+
+    async def record_sleep(delay: float) -> None:
+        sleeps.append(delay)
+
+    deliveries = [StrictDelivery(dumps(sample_artist_record)) for _ in range(1100)]
+    with (
+        patch.object(service, "shutdown_requested", False),
+        patch.object(service, "graph", _writing_driver(ServiceUnavailable("down"))),
+        patch.object(service, "outage_backoff", backoff),
+        patch("common.outage_backoff.asyncio.sleep", record_sleep),
+    ):
+        for delivery in deliveries:
+            await service.on_artist_message(delivery)  # type: ignore[arg-type]
+
+    assert [delivery.settlements for delivery in deliveries] == [[("nack", True)]] * 1100
+    assert len(sleeps) == 1100
+    assert set(sleeps[-100:]) == {backoff.max_delay}
+    assert backoff.consecutive_failures == 1100
