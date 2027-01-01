@@ -413,5 +413,5 @@ async def test_an_ambiguous_artist_retracts_its_edges_and_leaves_a_discogs_membe
 
     # Neither MBID is linked, neither entity's relationship is projected, Discogs' edge is untouched.
     assert mb_only(await node(neo4j_driver, "Artist", "7")) == {"mb_ambiguous_mbids": ["mbid-PERSON", "mbid-PROJECT"], "mb_dump_version": NEW}
-    assert await artist_edges(neo4j_driver) == [("7", "MEMBER_OF", "8", {})]
+    assert await artist_edges(neo4j_driver) == [("7", "MEMBER_OF", "8", {"listed_by_group": True})]
     await assert_replay_changes_nothing(neo4j_driver, batched, "artists", NEW, *records)
