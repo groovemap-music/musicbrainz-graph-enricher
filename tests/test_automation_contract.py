@@ -7,7 +7,7 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).parent.parent
-PYTHON_LIBRARIES_REVISION = "a81314453ac6d72870d415567d0fac330e5a9278"
+PYTHON_LIBRARIES_REVISION = "a7d41d06190426cb0394cc72a5a48cb9ae63c73f"
 # Recipes beyond the shared capability vocabulary (automation docs/justfile-contract.md, "Repository-specific extensions").
 REPOSITORY_EXTENSIONS = frozenset({"hygiene"})
 # The publication-hygiene recipe is automation docs/interfaces.md ("Run publication hygiene locally") plus the

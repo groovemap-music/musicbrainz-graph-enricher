@@ -157,7 +157,7 @@ dump is skipped too, and counted as `relationships_skipped_ambiguous`.
 
 ### Memberships Discogs also asserts
 
-The Discogs enricher writes `MEMBER_OF` too, with no `source` and no other property. Because the
+The Discogs enricher writes `MEMBER_OF` too, with no `source` and only its own flags, `listed_by_group` and `listed_by_member`. Because the
 MERGE pattern carries `source`, a Discogs membership is never matched, updated, or deleted here:
 a membership both catalogs assert is two edges between the same artists, one per catalog, and
 traversals that ignore provenance (shortest paths, Explore) see the same `MEMBER_OF` type either
@@ -179,10 +179,13 @@ from a `discogs-graph-enricher` commit in
 Discogs artist write first prunes, then merges, in one transaction:
 
 - Its MERGE of a membership a record lists matches every `MEMBER_OF` between the two artists,
-  whatever its `source`, and removes `mb_created` from each.
-- Its prune of a membership a record no longer lists marks a `source: 'musicbrainz'` edge
-  `mb_created`, handing it back to this service, and deletes every other edge, the unattributed
-  ones included. It never deletes an edge that carries `source: 'musicbrainz'`.
+  whatever its `source`, sets the flag of the record's own end (`listed_by_group` for the group's
+  record, `listed_by_member` for the member's), and removes `mb_created` from each.
+- Its prune of a membership a record no longer lists clears only that record's own flag. While the
+  other end's flag is still set, the edge stays. When none is left, it marks a
+  `source: 'musicbrainz'` edge `mb_created`, handing it back to this service, and deletes every
+  other edge, the unattributed ones included. It never deletes an edge that carries
+  `source: 'musicbrainz'`.
 
 `just contract-check` fails when the pinned statements stop doing either, and the integration
 tests run the pinned statements wherever Discogs writes a membership. To move the pin, run

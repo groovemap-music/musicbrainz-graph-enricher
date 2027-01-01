@@ -3,6 +3,13 @@
 All notable changes to this repository will be recorded here by Commitizen from
 Conventional Commits.
 
+## Unreleased
+
+### Release notes
+
+- **A long outage no longer loses messages.** The runtime moves from `0.1.0` to `0.3.3` (`a7d41d0`). Its retry delay doubled with every transient failure in a row, and at the 1025th the calculation overflowed and raised, so the delivery was left unsettled until the channel closed. With one delivery in flight at the 60 s cap that takes about 17 hours of Neo4j being down, and about 10 minutes with 100 in flight. Now the delay stays at the cap however long the outage lasts, and a delivery is requeued even if the wait itself fails. Update the image and redeploy.
+- **`NEO4J_TLS_ENABLED` and `NEO4J_TLS_VERIFY` are parsed strictly.** `on`, `1` and `yes` used to be ignored and left Bolt in plaintext; they now turn TLS on, so the Neo4j must answer encrypted Bolt with a certificate the system CAs trust, unless `NEO4J_TLS_VERIFY=false` is set on purpose. Accepted values are `true`, `1`, `yes`, `on`, `false`, `0`, `no`, `off` (any case); unset or blank is the default (TLS off, verification on). Any other value, such as `enable` or `y`, now stops the service at start-up with a `ValueError` naming the variable. Check both variables in your deployment before upgrading. This service does not read `POSTGRES_HOST` or `POSTGRES_PORT`, so the runtime's stricter port check does not affect it.
+
 ## v0.8.0 (2026-12-27)
 
 ### Release notes
