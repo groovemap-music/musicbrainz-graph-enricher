@@ -8,7 +8,8 @@ contracts/discogs-memberships/v1/contract.json and source.json. `just contract-c
 the pinned statements still carry the rules this service's withdrawal relies on.
 
 The prune statements are built by a function, so graphinator/relationship_projection.py is
-executed in a fresh namespace (it imports only `typing`); the MERGE statements are string literals
+executed in a fresh namespace. It imports `typing` and `graphinator.reference_id`; the latter is
+replaced by a stub for the run, because only the statement constants are read. The MERGE statements are string literals
 in graphinator/batch_projection.py and are read from its syntax tree, without running it.
 """
 
@@ -19,9 +20,11 @@ import json
 import re
 import subprocess
 import sys
+import types
 from hashlib import sha256
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -73,7 +76,12 @@ def merge_statements(source: str) -> dict[str, dict[str, Any]]:
 def prune_statements(source: str) -> dict[str, str]:
     """PRUNE_MEMBERS_CYPHER and PRUNE_GROUPS_CYPHER, as the module builds them."""
     namespace: dict[str, Any] = {"__name__": "discogs_relationship_projection"}
-    exec(compile(source, RELATIONSHIP_PROJECTION, "exec"), namespace)  # noqa: S102
+    stub = types.ModuleType("graphinator.reference_id")
+    stub.reference_ids = lambda _references: []  # type: ignore[attr-defined]  # never called: only the constants are read
+    package = types.ModuleType("graphinator")
+    package.__path__ = []  # type: ignore[attr-defined]
+    with patch.dict(sys.modules, {"graphinator": package, "graphinator.reference_id": stub}):
+        exec(compile(source, RELATIONSHIP_PROJECTION, "exec"), namespace)  # noqa: S102
     return {"members": namespace["PRUNE_MEMBERS_CYPHER"], "groups": namespace["PRUNE_GROUPS_CYPHER"]}
 
 
@@ -95,7 +103,8 @@ def main(argv: list[str]) -> int:
             "source.json's producer_commit. Each artist batch runs both prunes, then both merges, in one "
             "transaction. This service's withdrawal relies on them: a Discogs MERGE matches any MEMBER_OF "
             "between the two artists and removes mb_created, and a prune marks an edge with source "
-            "'musicbrainz' mb_created and deletes every other edge the record no longer lists."
+            "'musicbrainz' mb_created and deletes every other edge once neither end's flag is left: each end of a "
+            "membership writes its own flag (listed_by_group, listed_by_member) and a prune clears only its own end's."
         ),
         "order": ["prune_members", "prune_groups", "merge_members", "merge_groups"],
         "statements": {

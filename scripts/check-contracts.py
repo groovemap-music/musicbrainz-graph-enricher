@@ -128,13 +128,23 @@ def cypher_of(name: str) -> str:
     return " ".join(discogs["statements"][name]["cypher"].split())
 
 
-for name, pattern in (("merge_members", "MERGE (m)-[r:MEMBER_OF]->(a)"), ("merge_groups", "MERGE (a)-[r:MEMBER_OF]->(g)")):
+for name, pattern, flag in (
+    ("merge_members", "MERGE (m)-[r:MEMBER_OF]->(a)", "listed_by_group"),
+    ("merge_groups", "MERGE (a)-[r:MEMBER_OF]->(g)", "listed_by_member"),
+):
     merge = cypher_of(name)
     # No provenance in the pattern: it matches a MusicBrainz edge too, and confirms it by removing the mark.
-    assert f"{pattern} REMOVE r.mb_created" in merge, f"{name}: the Discogs MERGE no longer removes mb_created from what it matches"
+    # Each end writes only its own flag, so a record can never claim the other end's listing.
+    assert f"{pattern} SET r.{flag} = true REMOVE r.mb_created" in merge, (
+        f"{name}: the Discogs MERGE no longer removes mb_created from what it matches"
+    )
     assert "source" not in merge, f"{name}: the Discogs MERGE now reads or writes source; revisit SHARED_EDGE_TYPES"
-for name in ("prune_members", "prune_groups"):
+for name, own, other in (("prune_members", "listed_by_group", "listed_by_member"), ("prune_groups", "listed_by_member", "listed_by_group")):
     prune = cypher_of(name)
+    # A prune clears only its own end's flag and goes on only when the other end's flag is not set.
+    assert f"REMOVE rel._prune_lock, rel.{own} WITH rel WHERE coalesce(rel.{other}, false) = false FOREACH" in prune, (
+        f"{name}: the prune no longer clears only its own end's flag and stops while the other end lists the edge"
+    )
     assert "WHERE NOT t.id IN record.keep" in prune, f"{name}: the prune no longer covers only what the record stopped listing"
     assert "FOREACH (_ IN CASE WHEN rel.source = 'musicbrainz' THEN [1] ELSE [] END | SET rel.mb_created = true)" in prune, (
         f"{name}: the prune no longer hands a MusicBrainz edge back with mb_created"
