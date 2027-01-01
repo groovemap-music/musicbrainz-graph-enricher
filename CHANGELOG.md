@@ -3,12 +3,28 @@
 All notable changes to this repository will be recorded here by Commitizen from
 Conventional Commits.
 
-## Unreleased
+## v0.8.1 (2027-01-01)
 
 ### Release notes
 
-- **A long outage no longer loses messages.** The runtime moves from `0.1.0` to `0.3.3` (`a7d41d0`). Its retry delay doubled with every transient failure in a row, and at the 1025th the calculation overflowed and raised, so the delivery was left unsettled until the channel closed. With one delivery in flight at the 60 s cap that takes about 17 hours of Neo4j being down, and about 10 minutes with 100 in flight. Now the delay stays at the cap however long the outage lasts, and a delivery is requeued even if the wait itself fails. Update the image and redeploy.
+#### Before you upgrade
+
 - **`NEO4J_TLS_ENABLED` and `NEO4J_TLS_VERIFY` are parsed strictly.** `on`, `1` and `yes` used to be ignored and left Bolt in plaintext; they now turn TLS on, so the Neo4j must answer encrypted Bolt with a certificate the system CAs trust, unless `NEO4J_TLS_VERIFY=false` is set on purpose. Accepted values are `true`, `1`, `yes`, `on`, `false`, `0`, `no`, `off` (any case); unset or blank is the default (TLS off, verification on). Any other value, such as `enable` or `y`, now stops the service at start-up with a `ValueError` naming the variable. Check both variables in your deployment before upgrading. This service does not read `POSTGRES_HOST` or `POSTGRES_PORT`, so the runtime's stricter port check does not affect it.
+- **Order of deployment.** This release runs beside `discogs-graph-enricher` v0.11.2 and v0.11.3, in either order: it writes and withdraws only its own `source: 'musicbrainz'` edges, and both releases carry statements its tests run. Coming from before v0.8.0, follow the numbered steps of the v0.8.0 section below. Coming from before v0.7.0, start this service and let its startup split finish **before** `discogs-graph-enricher` v0.11.3 runs its one-time re-projection (its `PROJECTION_VERSION` is 2): that re-projection is what clears the unattributed marks, and if it runs first they stay until Discogs edits those artists or raises the version again.
+
+#### Fixes
+
+- **A long outage no longer loses messages.** The runtime moves from `0.1.0` to `0.3.3` (`a7d41d0`). Its retry delay doubled with every transient failure in a row, and at the 1025th the calculation overflowed and raised, so the delivery was left unsettled until the channel closed. With one delivery in flight at the 60 s cap that takes about 17 hours of Neo4j being down, and about 10 minutes with 100 in flight. Now the delay stays at the cap however long the outage lasts, and a delivery is requeued even if the wait itself fails. Update the image and redeploy.
+
+#### Other changes
+
+- The Discogs enricher's `MEMBER_OF` merge and prune statements are re-pinned from `discogs-graph-enricher` v0.11.3 (`f06c93805b24c59354817f398c817157516d68ea`) in `contracts/discogs-memberships/v1`. Each end of a membership now writes its own flag (`listed_by_group`, `listed_by_member`), and a Discogs prune deletes the edge only when no flag is left; `source` and `mb_created` are handled as before. No behaviour of this service changes. Its edges between two artists now also carry the Discogs flags where Discogs lists the membership.
+- `urllib3` moves from 2.8.0 to 2.8.1, which fixes four security problems of 2.8.0.
+
+### Fix
+
+- **deps**: update groovemap-runtime to 0.3.3 for the long-outage backoff fix
+- **deps**: update urllib3 to 2.8.1
 
 ## v0.8.0 (2026-12-27)
 

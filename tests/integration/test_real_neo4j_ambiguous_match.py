@@ -323,10 +323,10 @@ async def test_a_shared_membership_on_an_ambiguous_node_keeps_only_the_discogs_a
     await deliver(neo4j_driver, batched, "artists", *at(OLD, X, member))
     await discogs_write_artists(neo4j_driver, discogs_artist("7", members=("9",)))  # its MERGE matches the MusicBrainz edge
     assert (await graph_state(neo4j_driver))["edges"] == {
-        ("9", "MEMBER_OF", "7"): {"source": "musicbrainz", "mb_dump_version": OLD, "mb_owners": ["9"]}
+        ("9", "MEMBER_OF", "7"): {"source": "musicbrainz", "listed_by_group": True, "mb_dump_version": OLD, "mb_owners": ["9"]}
     }
 
     await deliver(neo4j_driver, batched, "artists", *at(NEW, X, Y))
 
-    # The MusicBrainz claim goes; the edge stays as Discogs'.
-    assert (await graph_state(neo4j_driver))["edges"] == {("9", "MEMBER_OF", "7"): {}}
+    # The MusicBrainz claim goes; the edge stays as Discogs', with the flag its group's record set.
+    assert (await graph_state(neo4j_driver))["edges"] == {("9", "MEMBER_OF", "7"): {"listed_by_group": True}}
