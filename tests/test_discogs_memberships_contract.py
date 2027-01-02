@@ -8,10 +8,11 @@ import subprocess
 from hashlib import sha256
 from pathlib import Path
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 
-from tests.discogs_memberships import CONTRACT, DISCOGS_MEMBERSHIPS, discogs_artist, statement_parameters
+from tests.discogs_memberships import CONTRACT, DISCOGS_MEMBERSHIPS, LOCK_ARTISTS, discogs_artist, discogs_write, statement_parameters
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -116,3 +117,14 @@ def test_the_parameters_are_the_shape_each_pinned_statement_reads() -> None:
         assert f"${entry['parameter']}" in entry["cypher"]
     assert parameters["prune_members"]["records"] == [{"key": "2", "keep": ["1"]}, {"key": "1", "keep": []}]
     assert parameters["merge_groups"]["groups"] == [{"artist_id": "1", "group_id": "2"}, {"artist_id": "1", "group_id": "3"}]
+
+
+@pytest.mark.asyncio
+async def test_a_discogs_write_first_locks_every_artist_it_writes_or_lists_in_string_order() -> None:
+    tx = AsyncMock()
+
+    await discogs_write(tx, discogs_artist("9", members=("2", "10")), discogs_artist("2", groups=("9", "1")))
+
+    statements = [call.args[0] for call in tx.run.await_args_list]
+    assert statements == [LOCK_ARTISTS, *(DISCOGS_MEMBERSHIPS[name] for name in CONTRACT["order"])]
+    assert tx.run.await_args_list[0].kwargs == {"ids": ["1", "10", "2", "9"]}
