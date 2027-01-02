@@ -85,8 +85,40 @@ def test_fresh_keys_avoid_every_stale_share_and_the_artist_without_a_membership(
 def test_arguments_sort_the_sizes_and_reject_a_share_that_is_none() -> None:
     args = bench_sweep.parse(["--stream", "artists", "--nodes", "300", "100", "--stale-share", "0.05"])
     assert (args.nodes, args.enriched_share, args.stale_share, args.repeats) == ([100, 300], 5, [20], 2)
+    assert args.index == ["none"]  # what production has
     with pytest.raises(SystemExit):
         bench_sweep.parse(["--stream", "artists", "--nodes", "100", "--stale-share", "0"])
+    with pytest.raises(SystemExit):
+        bench_sweep.parse(["--stream", "releases", "--nodes", "100", "--index", "edges"])
+
+
+@pytest.mark.asyncio
+async def test_every_step_of_the_sweep_is_timed(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The steps are found by name, so a renamed one would silently drop out of the results."""
+    phases = bench_sweep.Phases()
+    monkeypatch.setattr(service, "graph", FakeDriver())
+    monkeypatch.setattr(_projections, "stale_nodes", stale_once())
+    monkeypatch.setattr(service, "enrichment_stats", dict(service.enrichment_stats))
+    with phases.recording():
+        await service.sweep_withdrawn("artists", bench_sweep.CURRENT, {"artists": 0})
+    types = len(set(_projections.MB_RELATIONSHIP_MAP.values()))
+    assert phases.calls == {
+        "withdrawal_proven": 1,
+        "withdrawal_plan": 1,
+        "stale_relationships": types,
+        "stale_nodes": 2,
+        "withdraw_stale_nodes": 1,
+    }
+
+
+def stale_once() -> Any:
+    """One stale node at the first read; its chunk finds it refreshed, so the pass reads again and finds none."""
+    answers = iter([["1"], []])
+
+    async def read(_tx: Any, **_arguments: Any) -> list[str]:
+        return next(answers)
+
+    return read
 
 
 @pytest.mark.parametrize("stream", sorted(bench_sweep.LABELS))
@@ -109,10 +141,11 @@ async def test_a_run_times_every_index_mode_and_puts_the_data_back(stream: str, 
 
     monkeypatch.setattr(service, "sweep_withdrawn", sweep)
     monkeypatch.setattr(service, "enrichment_stats", dict(service.enrichment_stats))
-    args = bench_sweep.parse(["--stream", stream, "--nodes", "1000", "--stale-share", "0.05", "--repeats", "1"])
+    modes = bench_sweep.MODES[stream]
+    args = bench_sweep.parse(["--stream", stream, "--nodes", "1000", "--stale-share", "0.05", "--repeats", "1", "--index", *modes])
     rows = await bench_sweep.bench(args)
 
-    assert [row["index"] for row in rows] == list(bench_sweep.MODES[stream])
+    assert [row["index"] for row in rows] == list(modes)
     assert swept == [bench_sweep.CURRENT] * len(rows)
     assert all(row["reads"] == {"withdrawal_plan": ["NodeByLabelScan(n:Artist)"]} for row in rows)
     assert len(bench_sweep.table(rows).splitlines()) == 2 + len(rows)

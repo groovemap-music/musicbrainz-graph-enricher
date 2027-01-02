@@ -128,7 +128,7 @@ async def test_a_second_run_is_counted_and_swept_under_its_own_version() -> None
     [(_, counted)] = [call for call in tx.calls if call[0] == _projections.count_applied_query("labels")]
     assert counted["version"] == f"{V}+001"
     assert completions(tx) == [{"stream": "labels", "version": f"{V}+001", "started_at": SECOND}]
-    swept = [parameters["version"] for query, parameters in tx.calls if "_withdraw_lock" in query]
+    swept = [parameters["version"] for query, parameters in tx.calls if "WITH n LIMIT $limit" in query]
     assert swept == [f"{V}+001"]
 
 
@@ -138,4 +138,4 @@ async def test_a_completed_runs_signal_delivered_again_does_not_recount_it() -> 
     tx = ScriptedTx([completed(V), (_projections.count_applied_query("labels"), [{"applied": 1}])])
     assert (await signal(tx, FIRST, labels=2)).settlements == [("ack", None)]
     assert completions(tx) == []
-    assert [parameters["version"] for query, parameters in tx.calls if "_withdraw_lock" in query] == [V]
+    assert [parameters["version"] for query, parameters in tx.calls if "WITH n LIMIT $limit" in query] == [V]

@@ -163,7 +163,9 @@ async def one_release_flush(tx: Any, _candidates: int) -> None:
 
 async def releases_withdrawn(tx: Any, candidates: int) -> None:
     """The sweep of a newer dump, which no longer has the releases."""
-    assert await _projections.withdraw_stale_nodes(tx, "releases", NEW, unstamped=False) == (candidates, candidates)
+    found = await _projections.stale_nodes(tx, "releases", NEW, unstamped=False, limit=_projections.WITHDRAWAL_READ)
+    assert len(found) == candidates
+    assert await _projections.withdraw_stale_nodes(tx, "releases", NEW, found, unstamped=False) == (candidates, 0)
 
 
 async def releases_ambiguous(tx: Any, candidates: int) -> None:
@@ -239,13 +241,13 @@ def assert_cost(profiled: ProfiledTx, candidates: int) -> None:
       canonical media taxonomy, so a real graph has at most as many as that lists, fewer than these
       graphs do, and the pass does not grow with the catalog. It must not be repeated per row, which
       the limit on the whole statement would not notice.
-    - The sweep looks for its candidates by reading the label, once per chunk. It has no ids to seek.
+    - The sweep looks for its candidates by reading the label, once per pass. It has no ids to seek.
     """
     assert not profiled.deprecations
     assert len(medium_ids()) < CANDIDATES  # the taxonomy is still small; if it is not, reconsider the scan
     media = candidates + 2  # and `popular` and `kept`
     for position, ((hits, names), operators, plan) in enumerate(zip(profiled.profiles, profiled.operators, profiled.plans, strict=True)):
-        sweeps = "SET n._withdraw_lock" in plan.splitlines()[0]
+        sweeps = "WITH n LIMIT $limit RETURN n.id AS id" in plan.splitlines()[0]
         scans = [
             (name, cost, details)
             for name, cost, details in operators

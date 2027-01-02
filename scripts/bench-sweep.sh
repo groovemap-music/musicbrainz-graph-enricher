@@ -1,8 +1,11 @@
 #!/usr/bin/env bash
-# Times the withdrawal sweep against catalog size, with and without an index on mb_dump_version:
+# Times the withdrawal sweep against catalog size:
 #
 #   bash scripts/bench-sweep.sh --stream artists --nodes 1000000 3000000 10300000
 #   bash scripts/bench-sweep.sh --stream releases --nodes 1000000 5000000 19600000
+#
+# About a million stale releases, more than one read returns: --nodes 19600000 --stale-share 0.25.
+# With an index on mb_dump_version beside none: --index none nodes edges.
 #
 # Pulls nothing: the Neo4j image must already be present. BENCH_HEAP and BENCH_PAGECACHE size the
 # server; the defaults leave room on a 16 GB machine. See scripts/bench_sweep.py for the options.

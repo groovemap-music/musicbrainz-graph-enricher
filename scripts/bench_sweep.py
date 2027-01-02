@@ -1,16 +1,21 @@
-"""Time the withdrawal sweep against catalog size, with and without an index on `mb_dump_version`.
+"""Time the withdrawal sweep against catalog size.
 
 Each size grows one graph to N Discogs nodes of the stream's label, of which a share carries
 MusicBrainz data and a share of that is stale (stamped by an older dump). Each case then runs the
-service's own `sweep_withdrawn` and checks that it withdrew exactly the stale part. The index modes:
+service's own `sweep_withdrawn` and checks that it withdrew exactly the stale part. `--index` adds
+cases with an index on `mb_dump_version`, which the sweep does without (docs/graph-enrichment.md,
+"What a sweep costs"):
 
     none    what production has: `id` and `mbid` are indexed, `mb_dump_version` is not
     nodes   plus a range index on the label's `mb_dump_version`
     edges   plus one on MEMBER_OF's `mb_dump_version` (artists only)
 
 Beside the sweep it times what the index costs (its build, its store size, raising the stamps of
-unchanged records, which every dump does to every node) and one read of every stale id, which is what
-a sweep that looked for its candidates once, instead of once per chunk, would pay without an index.
+unchanged records, which every dump does to every node) and one bare read of every stale id, the least
+a sweep without an index can pay. The JSON lines also say how long each step of the sweep took and how
+often it ran, so `stale_nodes` and `stale_relationships` show what its reads cost. One read returns at
+most `WITHDRAWAL_READ` ids: a stale share of 0.25 of 19.6 million releases, about a million, shows a
+pass that reads again. `peak_rss_mib` is the most memory this process has held so far, driver included.
 
 Background writes are kept out of the timings. Community has no procedure that asks for a checkpoint
 (`db.checkpoint()` is Enterprise only), so bench-sweep.sh makes the server checkpoint every 10 s, and
@@ -29,6 +34,7 @@ import asyncio
 import contextlib
 import json
 import os
+import resource
 import subprocess
 import sys
 import time
@@ -94,11 +100,17 @@ def parse(argv: list[str] | None = None) -> argparse.Namespace:
         metavar="SHARE",
         help="stale share of those (default 0.01 0.05)",
     )
+    parser.add_argument(
+        "--index", choices=MODES["artists"], nargs="+", default=["none"], help="index modes to time (default none; edges is for artists only)"
+    )
     parser.add_argument("--repeats", type=int, default=2)
     args = parser.parse_args(argv)
     args.nodes = sorted(set(args.nodes))
     if args.nodes[0] < 1 or args.repeats < 1:
         parser.error("--nodes and --repeats must be positive")
+    args.index = [mode for mode in MODES[args.stream] if mode in args.index]
+    if not args.index:
+        parser.error(f"--index has no mode for {args.stream}; it knows {', '.join(MODES[args.stream])}")
     return args
 
 
@@ -292,7 +304,14 @@ async def use_indexes(driver: Any, stream: str, mode: str) -> dict[str, Any]:
 class Phases:
     """Time spent and statements sent in each step of the sweep, by wrapping the projections it calls."""
 
-    STEPS = ("withdrawal_proven", "withdrawal_plan", "withdraw_stale_relationships", "withdraw_stale_nodes")
+    STEPS = (
+        "withdrawal_proven",
+        "withdrawal_plan",
+        "stale_relationships",
+        "withdraw_stale_relationships",
+        "stale_nodes",
+        "withdraw_stale_nodes",
+    )
 
     def __init__(self) -> None:
         self.seconds: dict[str, float] = {}
@@ -348,6 +367,11 @@ async def read_plans(driver: Any, phases: Phases) -> dict[str, list[str]]:
                 reads.update(leaf for leaf in leaves(summary.plan) if not leaf.startswith("Argument"))
             found[phase] = sorted(reads)
     return found
+
+
+def peak_rss_mib() -> float:
+    """The most memory this process has held so far. Linux counts it in KiB, macOS in bytes."""
+    return round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / (1024**2 if sys.platform == "darwin" else 1024), 1)
 
 
 async def one_read(driver: Any, stream: str) -> float:
@@ -430,11 +454,24 @@ async def sweep(driver: Any, stream: str, layout: Layout, stale_every: int) -> d
         "one_read_s": round(read_s, 2),
         "phase_s": {name: round(seconds, 2) for name, seconds in phases.seconds.items()},
         "phase_calls": phases.calls,
+        "peak_rss_mib": peak_rss_mib(),
         "reads": plans,
     }
 
 
-COLUMNS = ("nodes", "enriched", "stale_nodes", "stale_edges", "index", "sweep_s", "one_read_s", "stamps_per_s", "index_build_s", "index_mib")
+COLUMNS = (
+    "nodes",
+    "enriched",
+    "stale_nodes",
+    "stale_edges",
+    "index",
+    "sweep_s",
+    "one_read_s",
+    "peak_rss_mib",
+    "stamps_per_s",
+    "index_build_s",
+    "index_mib",
+)
 
 
 def table(rows: list[dict[str, Any]]) -> str:
@@ -464,7 +501,7 @@ async def bench(args: argparse.Namespace) -> list[dict[str, Any]]:
             print(f"seeded {nodes} {args.stream} in {time.perf_counter() - started:.0f} s", file=sys.stderr, flush=True)
             keys = fresh_keys(layout, args.stale_share, STAMPED_RECORDS)
             for repeat in range(args.repeats):
-                for mode in MODES[args.stream]:
+                for mode in args.index:
                     built = await use_indexes(driver, args.stream, mode)
                     rate = round(await raise_stamps(driver, args.stream, keys, args.enriched_share)) if keys else None
                     for stale_every in args.stale_share:
