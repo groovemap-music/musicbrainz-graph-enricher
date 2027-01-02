@@ -3,9 +3,11 @@
 contracts/discogs-memberships/v1/contract.json holds them byte for byte from a
 discogs-graph-enricher commit (scripts/pin-discogs-memberships.py). Tests that need Discogs to
 assert or drop a membership call `discogs_write_artists`, never a hand-written stand-in, so the
-withdrawal rules are tested against what Discogs really runs. Only the enricher's upsert of the
-artists themselves is not pinned: `LOCK_RECORDS` takes the node locks it takes as of that commit, at
-the same point. From f053977 on, the enricher first locks the artists a record lists too, sorted by id.
+withdrawal rules are tested against what Discogs really runs. Only the enricher's first statement,
+its lock of the artists, is not pinned: `LOCK_ARTISTS` and `artist_lock_order` repeat
+LOCK_ARTISTS_CYPHER and `artist_lock_order` of graphinator/relationship_projection.py at that commit,
+so look at those two when the pin moves. The pinned statements carry `USING INDEX SEEK`, so a graph
+they run on needs the constraint on `Artist.id`.
 """
 
 from __future__ import annotations
@@ -18,13 +20,18 @@ from typing import Any
 CONTRACT = json.loads((Path(__file__).resolve().parents[1] / "contracts/discogs-memberships/v1/contract.json").read_text())
 DISCOGS_MEMBERSHIPS: dict[str, str] = {name: entry["cypher"] for name, entry in CONTRACT["statements"].items()}
 
-# The enricher upserts a batch's artists before anything else, so it holds their nodes from the start.
-LOCK_RECORDS = "UNWIND $ids AS id MERGE (a:Artist {id: id}) SET a._record_lock = true REMOVE a._record_lock"
+# The first write of every Discogs artist transaction, so it holds all these artists from the start.
+LOCK_ARTISTS = "UNWIND $ids AS id MERGE (n:Artist {id: id}) SET n._membership_lock = true REMOVE n._membership_lock"
 
 
 def discogs_artist(artist_id: str, *, members: tuple[str, ...] = (), groups: tuple[str, ...] = ()) -> dict[str, Any]:
     """A Discogs artist record as far as its memberships go: the ids its members and groups list."""
     return {"id": artist_id, "members": [{"id": member} for member in members], "groups": [{"id": group} for group in groups]}
+
+
+def artist_lock_order(artists: list[dict[str, Any]]) -> list[str]:
+    """Every artist id the records carry or list, once each, sorted as strings: the order the enricher locks them in."""
+    return sorted({a["id"] for a in artists} | {listed["id"] for a in artists for listed in (*a["members"], *a["groups"])})
 
 
 def statement_parameters(artists: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
@@ -38,12 +45,12 @@ def statement_parameters(artists: list[dict[str, Any]]) -> dict[str, dict[str, A
 
 
 async def discogs_write(tx: Any, *artists: dict[str, Any]) -> None:
-    """One Discogs artist batch in the caller's transaction: lock the records, both prunes, then both writes.
+    """One Discogs artist batch in the caller's transaction: lock the artists, both prunes, then both writes.
 
     As in the enricher, a write with no rows is not run.
     """
     parameters = statement_parameters(list(artists))
-    await (await tx.run(LOCK_RECORDS, ids=[artist["id"] for artist in artists])).consume()
+    await (await tx.run(LOCK_ARTISTS, ids=artist_lock_order(list(artists)))).consume()
     for name in CONTRACT["order"]:
         if name.startswith("merge_") and not next(iter(parameters[name].values())):
             continue
