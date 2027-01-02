@@ -434,9 +434,15 @@ LOCK_AND_READ_MEMBERSHIPS_CYPHER = (
     "RETURN elementId(r) AS id, s.id AS member, t.id AS band, r.source IS NULL AS discogs, "
     f"(candidate AND {_UNMARKED}) AS unmarked"
 )
-UNCLAIM_MEMBERSHIPS_CYPHER = (
-    f"MATCH ()-[r:MEMBER_OF]->() WHERE elementId(r) IN $ids AND {_UNMARKED} REMOVE r.source, r.mb_dump_version, r.mb_owners RETURN count(*) AS n"
-)
+
+
+def _unclaim_cypher(condition: str) -> str:
+    return (
+        f"MATCH ()-[r:MEMBER_OF]->() WHERE elementId(r) IN $ids AND {condition} REMOVE r.source, r.mb_dump_version, r.mb_owners RETURN count(*) AS n"
+    )
+
+
+UNCLAIM_MEMBERSHIPS_CYPHER = _unclaim_cypher(_UNMARKED)
 
 
 async def shared_memberships(tx: Any, edges: dict[str, str]) -> tuple[list[str], list[str]]:
@@ -817,6 +823,12 @@ async def ambiguous_endpoints(tx: Any, ids: list[str]) -> dict[str, str | None]:
         return {}
     result = await tx.run(LOCK_ARTIST_ENDPOINTS_CYPHER, ids=sorted(set(ids)))
     return {str(row["id"]): row["stamp"] async for row in result}
+
+
+async def lock_endpoints(tx: Any, edges: list[tuple[str, str, str]]) -> None:
+    """Lock both artists of every edge (id, one artist's id, the other's), each once, in the same order as above."""
+    artists = sorted({artist for _, *ends in edges for artist in ends})
+    await (await tx.run(LOCK_ARTIST_ENDPOINTS_CYPHER, ids=artists)).consume()
 
 
 def refuses_endpoints(ambiguous: dict[str, str | None], version: str | None, *ids: str) -> bool:
@@ -1502,6 +1514,22 @@ BATCH_PROJECTIONS: dict[str, BatchProjection] = {
 # (a requeued record redelivered behind the control event) either commits first and keeps it, or
 # waits for the sweep and then restores it.
 #
+# A chunk of relationships locks the artists at both ends first, in the order the startup split
+# describes ("Lock order" there), and the edges only then. Deleting an edge needs its two artists, so
+# a sweep that locked the edges first wanted the artists while it held an edge, and a Discogs prune,
+# which holds its record's artist and then wants the edge, deadlocked with it. Every type this
+# service writes joins two artists (`_edge_merge` runs between two `:Artist` matches), so every type
+# takes this order. Of them Discogs writes only MEMBER_OF, but it locks the artists the other types
+# join too, so a sweep of those, with no order of its own, could still deadlock with it on the artists.
+#
+# This means fewer deadlocks, not none, for every type, so the retry of `session.execute_write`
+# stays. What is left is any writer that takes artists in another order:
+# - a Discogs batch (as pinned), which locks its records' artists and the ones they list as listed;
+# - a Discogs prune that deletes Discogs' own edge, which needs the far artist last;
+# - another replica's record batch, which locks its records' artists as delivered, before the sorted
+#   lock of its relations' artists; its node sweep, which locks artists as it finds them; and its
+#   retraction of an ambiguous artist, which locks that artist, its edges, then the far artists.
+#
 # Unstamped data, written before this service stamped dump versions, counts as stale only when the
 # graph proves a whole earlier dump was stamped (`withdrawal_proven`). Otherwise the first sweep
 # after deploying this mid-dump would withdraw every node the dump enriched before the deploy.
@@ -1592,34 +1620,38 @@ async def withdraw_stale_relationships(
     An edge this service created is deleted. A shared-type edge it did not create, or cannot tell
     it created (one written before `mb_created` existed), loses only the MusicBrainz claim
     (`source`, the stamp and the owners), unless Discogs holds its own edge beside it: then it is
-    deleted too (see `SHARED_EDGE_TYPES`).
+    deleted too (see `SHARED_EDGE_TYPES`). The artists are locked before the edges (see above).
     """
     if edge_type not in MB_RELATIONSHIP_MAP.values():
         raise ValueError(f"{edge_type!r} is not a MusicBrainz relationship type")
     predicate = _edge_predicate("r", unstamped=unstamped)
     # Cypher relationship types cannot be parameters; edge_type is restricted to the map.
+    # Read without a lock: an edge lock here would come before the artists'.
     result = await tx.run(
-        f"MATCH ()-[r:{edge_type}]->() WHERE {predicate} WITH r LIMIT $limit "
-        "SET r._withdraw_lock = true REMOVE r._withdraw_lock RETURN elementId(r) AS id",
+        f"MATCH (s)-[r:{edge_type}]->(t) WHERE {predicate} WITH s, r, t LIMIT $limit RETURN elementId(r) AS id, s.id AS source, t.id AS target",
         version=version,
         limit=limit,
     )
-    candidates = [row["id"] async for row in result]
-    if not candidates:
+    rows = [(row["id"], row["source"], row["target"]) async for row in result]
+    if not rows:
         return 0, 0, 0
+    candidates = [edge for edge, _, _ in rows]
+    await lock_endpoints(tx, rows)
+    # From here on each statement asks for the predicate again, under the locks: a write that
+    # stamped a candidate since it was read keeps its claim.
     unclaimed = 0
-    shared: list[str] = []
     if edge_type in SHARED_EDGE_TYPES:
-        # Under the locks: a write that stamped a candidate meanwhile keeps its claim.
-        still_stale = f"MATCH (s)-[r:{edge_type}]->() WHERE elementId(r) IN $ids AND {predicate} RETURN elementId(r) AS id, s.id AS member"
-        stale = {row["id"]: row["member"] async for row in await tx.run(still_stale, ids=candidates, version=version)}
-        shared, _ = await shared_memberships(tx, stale)
-    if shared:
-        result = await tx.run(UNCLAIM_MEMBERSHIPS_CYPHER, ids=shared)
-        unclaimed = int((await result.single())["n"])
+        shared, _ = await shared_memberships(tx, {edge: source for edge, source, _ in rows})
+        if shared:
+            result = await tx.run(_unclaim_cypher(f"{_UNMARKED} AND {predicate}"), ids=shared, version=version)
+            unclaimed = int((await result.single())["n"])
     # An edge only unclaimed above no longer carries `source`, so this leaves it alone.
     result = await tx.run(
-        f"MATCH ()-[r:{edge_type}]->() WHERE elementId(r) IN $ids AND {predicate} DELETE r RETURN count(*) AS n", ids=candidates, version=version
+        f"MATCH ()-[r:{edge_type}]->() WHERE elementId(r) IN $ids "
+        "SET r._withdraw_lock = true REMOVE r._withdraw_lock "
+        f"WITH r WHERE {predicate} DELETE r RETURN count(*) AS n",
+        ids=candidates,
+        version=version,
     )
     deleted = int((await result.single())["n"])
     return len(candidates), deleted, unclaimed
@@ -1789,11 +1821,11 @@ async def prune_applied(tx: Any, data_type: str, version: str, *, limit: int = P
 # a Discogs write, which holds artists and then wants the shared edge, deadlocked with it.
 #
 # The sort key is the `id` property of the Artist nodes, each once, compared as a STRING by code
-# point, ascending ('10' before '2', not by number). It is sorted here, in Python (`sorted`), and the
-# statement locks in the order of the list it is given. That is the key of this service's
-# relationship writes too (`ambiguous_endpoints`), and it does not depend on which way a membership
-# points, so two memberships of the same two artists in opposite directions, or two replicas'
-# splits, ask in the same order.
+# point, ascending ('10' before '2', not by number). It is sorted in Python (`lock_endpoints`), and
+# the statement locks in the order of the list it is given. The withdrawal sweep and this service's
+# relationship writes (`ambiguous_endpoints`) use the same key. It does not depend on which way a
+# membership points, so two memberships of the same two artists in opposite directions, or two
+# replicas' splits, ask in the same order.
 #
 # This means fewer deadlocks with Discogs, not none. Discogs (as pinned) has no order of its own
 # among artists: its transaction holds its records' nodes first and then locks the artists they
@@ -1824,8 +1856,7 @@ async def split_shared_memberships(tx: Any, *, limit: int | None = None) -> tupl
     if not rows:
         return 0, 0
     candidates = [edge for edge, _, _ in rows]
-    artists = sorted({artist for _, *ends in rows for artist in ends})
-    await (await tx.run(LOCK_ARTIST_ENDPOINTS_CYPHER, ids=artists)).consume()
+    await lock_endpoints(tx, rows)
     shared, beside = await shared_memberships(tx, {edge: member for edge, member, _ in rows})
     if beside:
         mark = f"MATCH ()-[r:MEMBER_OF]->() WHERE elementId(r) IN $ids AND {_UNMARKED} SET r.mb_created = true"

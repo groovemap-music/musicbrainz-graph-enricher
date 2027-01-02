@@ -1,6 +1,6 @@
-"""Live Neo4j checks of the startup split of shared memberships beside Discogs writes.
+"""Live Neo4j checks of the startup split and the withdrawal sweep beside Discogs writes.
 
-The split and a Discogs write both need a membership's two artists and its edge. Which locks each
+Each of the two and a Discogs write need a membership's two artists and its edge. Which locks each
 takes, in which order, and what Neo4j does when they collide, only a real Neo4j shows. Discogs'
 side runs the pinned statements (tests/discogs_memberships.py). Every wait has a time limit. The
 number of retried deadlocks is printed, not asserted: `just test-integration` with `-rP` shows it.
@@ -10,7 +10,8 @@ from __future__ import annotations
 
 import asyncio
 import os
-from typing import Any
+from functools import partial
+from typing import TYPE_CHECKING, Any
 from unittest.mock import patch
 
 import pytest
@@ -22,6 +23,10 @@ from brainzgraphinator import _projections
 from tests.discogs_memberships import discogs_artist, discogs_write, discogs_write_artists
 
 
+if TYPE_CHECKING:
+    from collections.abc import Awaitable, Callable
+
+
 pytestmark = pytest.mark.integration
 
 BY_GROUP, BY_MEMBER = {"listed_by_group": True}, {"listed_by_member": True}
@@ -29,6 +34,7 @@ BOTH = {**BY_GROUP, **BY_MEMBER}
 STAMP = {"mb_dump_version": "20261101", "mb_owners": ["1"]}
 SHARED = {"source": "musicbrainz", **STAMP}  # one edge for both catalogs, as an older graph holds it
 MB_EDGE = {**SHARED, "mb_created": True}
+NEW = "20261201"  # the dump whose sweep finds STAMP stale
 
 
 async def run(driver: AsyncDriver, query: str, **parameters: Any) -> list[dict[str, Any]]:
@@ -53,11 +59,12 @@ async def neo4j_driver() -> AsyncDriver:
         await driver.close()
 
 
-async def seed(driver: AsyncDriver, *edges: tuple[str, str, dict[str, Any]]) -> None:
-    """The MEMBER_OF edges given as (member, group, properties), and their artists."""
+async def seed(driver: AsyncDriver, *edges: tuple[str, str, dict[str, Any]], edge_type: str = "MEMBER_OF") -> None:
+    """The edges given as (member, group, properties), and their artists."""
     await run(
         driver,
-        "UNWIND $rows AS row MERGE (m:Artist {id: row.member}) MERGE (g:Artist {id: row.band}) CREATE (m)-[r:MEMBER_OF]->(g) SET r = row.props",
+        "UNWIND $rows AS row MERGE (m:Artist {id: row.member}) MERGE (g:Artist {id: row.band}) "
+        f"CREATE (m)-[r:{edge_type}]->(g) SET r = row.props",
         rows=[{"member": member, "band": band, "props": props} for member, band, props in edges],
     )
 
@@ -150,23 +157,31 @@ def report_retries(caplog: pytest.LogCaptureFixture) -> None:
     print(f"transactions retried: {len(retried)}, of them deadlocks: {len(deadlocks)}")
 
 
-async def race(driver: AsyncDriver, pause_after: int, *batches: list[dict[str, Any]]) -> None:
-    """Split while Discogs writes `batches`, both in managed transactions: an error either gives up on is raised."""
+async def overlap(driver: AsyncDriver, pause_after: int, step: Callable[[Any], Awaitable[Any]], *writes: Callable[[], Awaitable[None]]) -> Any:
+    """Run `writes` while `step` pauses, all in managed transactions: an error one gives up on is raised. Returns what `step` did."""
     started = asyncio.Event()
 
-    async def split() -> None:
+    async def paused() -> Any:
         try:
             async with driver.session(database="neo4j") as session:
-                await session.execute_write(lambda tx: _projections.split_shared_memberships(PausedTx(tx, started, pause_after)))
+                return await session.execute_write(lambda tx: step(PausedTx(tx, started, pause_after)))
         finally:
             started.set()
 
-    async def discogs(records: list[dict[str, Any]]) -> None:
+    async def write(run_write: Callable[[], Awaitable[None]]) -> None:
         await started.wait()
-        await discogs_write_artists(driver, *records)
+        await run_write()
 
     async with asyncio.timeout(60):
-        await asyncio.gather(split(), *(discogs(records) for records in batches))
+        result, *_ = await asyncio.gather(paused(), *(write(run_write) for run_write in writes))
+    return result
+
+
+async def race(driver: AsyncDriver, pause_after: int, *batches: list[dict[str, Any]]) -> None:
+    """Split while Discogs writes `batches`."""
+    await overlap(
+        driver, pause_after, _projections.split_shared_memberships, *(partial(discogs_write_artists, driver, *records) for records in batches)
+    )
 
 
 # The split's statements: read the candidates, lock the artists, lock the edges.
@@ -253,6 +268,173 @@ async def test_two_splits_and_many_discogs_writers_together_keep_every_membershi
     report_retries(caplog)
 
 
+# ── The withdrawal sweep ─────────────────────────────────────────────────
+
+
+async def withdraw(tx: Any, edge_type: str = "MEMBER_OF") -> tuple[int, int, int]:
+    return await _projections.withdraw_stale_relationships(tx, edge_type, NEW, unstamped=False)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("edge", [{**MB_EDGE, **BY_MEMBER}, {**SHARED, **BY_MEMBER}], ids=["marked", "shared"])
+async def test_the_withdrawal_holds_no_edge_while_it_waits_for_an_artist(neo4j_driver: AsyncDriver, edge: dict[str, Any]) -> None:
+    """Neither transaction is managed, so a deadlock fails this test instead of being retried.
+
+    Discogs holds artist 1, its record, and its prune then wants the edge MusicBrainz withdraws. A
+    withdrawal that locked the edge first held it while it waited for artist 1: a deadlock.
+    """
+    await seed(neo4j_driver, ("1", "2", edge))
+
+    async def withdrawal() -> tuple[int, int, int]:
+        async with neo4j_driver.session(database="neo4j") as session, await session.begin_transaction() as tx:
+            counts = await withdraw(tx)
+            await tx.commit()
+            return counts
+
+    async with asyncio.timeout(60):
+        async with neo4j_driver.session(database="neo4j") as session, await session.begin_transaction() as tx:
+            await (await tx.run("MATCH (a:Artist {id: '1'}) SET a.name = 'one'")).consume()
+            withdrawing = asyncio.create_task(withdrawal())
+            try:
+                done, _ = await asyncio.wait({withdrawing}, timeout=2)
+                assert not done, "the withdrawal did not wait for the artist Discogs holds"
+                await discogs_write(tx, discogs_artist("1"))  # lists no group any more
+                await tx.commit()
+            except BaseException:
+                withdrawing.cancel()
+                await asyncio.gather(withdrawing, return_exceptions=True)
+                raise
+        # The prune handed a shared edge back to MusicBrainz meanwhile. Read again under the locks,
+        # it is MusicBrainz's alone: deleted, not unclaimed.
+        assert await withdrawing == (1, 1, 0)
+
+    assert await memberships(neo4j_driver) == {}
+
+
+@pytest.mark.asyncio
+async def test_withdrawing_a_type_discogs_never_writes_waits_for_the_artists_in_order(neo4j_driver: AsyncDriver) -> None:
+    """Discogs never touches a TAUGHT edge, but it locks the same artists; unmanaged, as above.
+
+    It holds artist 1 and goes on to 2. The withdrawal must wait at 1 and not hold 2 meanwhile.
+    """
+    await seed(neo4j_driver, ("2", "1", MB_EDGE), edge_type="TAUGHT")
+
+    async def withdrawal() -> tuple[int, int, int]:
+        async with neo4j_driver.session(database="neo4j") as session, await session.begin_transaction() as tx:
+            counts = await withdraw(tx, "TAUGHT")
+            await tx.commit()
+            return counts
+
+    async with asyncio.timeout(60):
+        async with neo4j_driver.session(database="neo4j") as session, await session.begin_transaction() as tx:
+            await (await tx.run("MATCH (a:Artist {id: '1'}) SET a.name = 'one'")).consume()
+            withdrawing = asyncio.create_task(withdrawal())
+            try:
+                done, _ = await asyncio.wait({withdrawing}, timeout=2)
+                assert not done, "the withdrawal did not wait for the artist Discogs holds"
+                await discogs_write(tx, discogs_artist("1", groups=("2",)))
+                await tx.commit()
+            except BaseException:
+                withdrawing.cancel()
+                await asyncio.gather(withdrawing, return_exceptions=True)
+                raise
+        assert await withdrawing == (1, 1, 0)
+
+    assert await run(neo4j_driver, "MATCH ()-[r:TAUGHT]->() RETURN count(r) AS n") == [{"n": 0}]
+    assert await memberships(neo4j_driver) == {("1", "2"): [BY_MEMBER]}
+
+
+@pytest.mark.asyncio
+@PAUSES
+@pytest.mark.parametrize(
+    ("record", "expected"),
+    [
+        (discogs_artist("1", groups=("2",)), [BOTH]),
+        (discogs_artist("2", members=("1",)), [BY_GROUP]),
+        (discogs_artist("1"), [BY_GROUP]),
+        (discogs_artist("2"), None),
+    ],
+    ids=["member-lists-it", "group-lists-it", "member-drops-it", "group-drops-it"],
+)
+async def test_a_discogs_write_during_the_withdrawal_leaves_what_discogs_asserts(
+    neo4j_driver: AsyncDriver, caplog: pytest.LogCaptureFixture, pause_after: int, record: dict[str, Any], expected: list[dict[str, Any]] | None
+) -> None:
+    """The group listed the member before. Whichever of the two commits first, MusicBrainz's claim goes."""
+    await seed(neo4j_driver, ("1", "2", {**SHARED, **BY_GROUP}))
+
+    await overlap(neo4j_driver, pause_after, withdraw, partial(discogs_write_artists, neo4j_driver, record))
+
+    assert await memberships(neo4j_driver) == ({} if expected is None else {("1", "2"): expected})
+    report_retries(caplog)
+
+
+@pytest.mark.asyncio
+@PAUSES
+@pytest.mark.parametrize("edge_type", ["MEMBER_OF", "TAUGHT"])
+async def test_an_edge_stamped_during_the_withdrawal_is_kept(
+    neo4j_driver: AsyncDriver, caplog: pytest.LogCaptureFixture, pause_after: int, edge_type: str
+) -> None:
+    """A record of the new dump asserts the edge after the sweep read it: kept, or written back behind the sweep."""
+    await seed(neo4j_driver, ("1", "2", MB_EDGE), edge_type=edge_type)
+    relation = {"type": {"MEMBER_OF": "member of band", "TAUGHT": "teacher"}[edge_type], "target_discogs_artist_id": "2"}
+
+    async def assert_it_again() -> None:
+        async with neo4j_driver.session(database="neo4j") as session:
+            counters = dict.fromkeys(service.enrichment_stats, 0)
+            await session.execute_write(lambda tx: _projections.create_relationship_edges(tx, "1", [relation], counters, NEW))
+
+    counts = await overlap(neo4j_driver, pause_after, partial(withdraw, edge_type=edge_type), assert_it_again)
+
+    print(f"candidates, deleted, unclaimed: {counts}")
+    rows = await run(neo4j_driver, f"MATCH (:Artist {{id: '1'}})-[r:{edge_type}]->(:Artist {{id: '2'}}) RETURN properties(r) AS props")
+    assert rows == [{"props": {**MB_EDGE, "mb_dump_version": NEW, "mb_owners": ["1"]}}]
+    report_retries(caplog)
+
+
+@pytest.mark.asyncio
+async def test_two_withdrawals_and_many_discogs_writers_together_leave_what_discogs_asserts(
+    neo4j_driver: AsyncDriver, caplog: pytest.LogCaptureFixture
+) -> None:
+    """300 stale memberships between 100 artists, every artist delivered while two replicas sweep in chunks of 20.
+
+    Both ends list two in three of them and neither end the rest, so Discogs' prunes run on edges the
+    sweeps want. Half are shared, half MusicBrainz's alone beside Discogs' own edge.
+    """
+    members: dict[str, list[str]] = {f"a{number}": [] for number in range(100)}
+    groups: dict[str, list[str]] = {f"a{number}": [] for number in range(100)}
+    stored: list[tuple[str, str, dict[str, Any]]] = []
+    expected: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    for number in range(300):
+        member, band = f"a{number % 100}", f"a{(number % 100 + (20, 50, 30)[number // 100]) % 100}"
+        stored += [(member, band, {**SHARED, **BOTH})] if number % 2 else [(member, band, MB_EDGE), (member, band, BOTH)]
+        if number % 3:
+            members[band].append(member)
+            groups[member].append(band)
+            expected[member, band] = [BOTH]
+    await seed(neo4j_driver, *stored)
+    records = [discogs_artist(name, members=tuple(members[name]), groups=tuple(groups[name])) for name in members]
+    writers = asyncio.Semaphore(16)
+
+    async def write(record: dict[str, Any]) -> None:
+        async with writers:
+            await discogs_write_artists(neo4j_driver, record)
+
+    async def sweep() -> None:
+        while True:
+            async with neo4j_driver.session(database="neo4j") as session:
+                found, _, _ = await session.execute_write(
+                    lambda tx: _projections.withdraw_stale_relationships(tx, "MEMBER_OF", NEW, unstamped=False, limit=20)
+                )
+            if not found:
+                return
+
+    async with asyncio.timeout(120):
+        await asyncio.gather(sweep(), sweep(), *(write(record) for record in records))
+
+    assert await memberships(neo4j_driver) == expected
+    report_retries(caplog)
+
+
 class ProfiledTx:
     """A transaction that profiles each statement and keeps its database hits and plan operators."""
 
@@ -300,28 +482,32 @@ async def split_step(tx: Any, members: int) -> None:
 
 
 async def withdraw_step(tx: Any, members: int) -> None:
-    counts = await _projections.withdraw_stale_relationships(tx, "MEMBER_OF", "20261201", unstamped=False)
-    assert counts == (members, members // 2, members // 2)
+    assert await withdraw(tx) == (members, members // 2, members // 2)
+
+
+async def withdraw_taught_step(tx: Any, members: int) -> None:
+    assert await withdraw(tx, "TAUGHT") == (members, members, 0)
 
 
 async def retract_step(tx: Any, members: int) -> None:
     await _projections.retract_ambiguous_relationships(tx, [f"m{number}" for number in range(min(members, RETRACTED))], "20261201")
 
 
-async def seed_crowd(tx: Any, candidates: int, crowd: int) -> None:
+async def seed_crowd(tx: Any, candidates: int, crowd: int, edge_type: str = "MEMBER_OF") -> None:
     """One group with `candidates` unmarked MusicBrainz members, every other one beside a Discogs edge, and a Discogs crowd."""
     await (
         await tx.run(
             "MERGE (g:Artist {id: 'G'}) WITH g UNWIND range(0, $candidates - 1) AS n MERGE (m:Artist {id: 'm' + toString(n)}) "
-            "CREATE (m)-[r:MEMBER_OF]->(g) SET r = $shared "
-            "FOREACH (_ IN CASE WHEN n % 2 = 1 THEN [1] ELSE [] END | CREATE (m)-[:MEMBER_OF {listed_by_group: true}]->(g))",
+            f"CREATE (m)-[r:{edge_type}]->(g) SET r = $shared "
+            f"FOREACH (_ IN CASE WHEN n % 2 = 1 THEN [1] ELSE [] END | CREATE (m)-[:{edge_type} {{listed_by_group: true}}]->(g))",
             candidates=candidates,
             shared=SHARED,
         )
     ).consume()
     await (
         await tx.run(
-            "MATCH (g:Artist {id: 'G'}) UNWIND range(1, $crowd) AS n CREATE (:Artist {id: 'x' + toString(n)})-[:MEMBER_OF {listed_by_group: true}]->(g)",
+            "MATCH (g:Artist {id: 'G'}) UNWIND range(1, $crowd) AS n "
+            f"CREATE (:Artist {{id: 'x' + toString(n)}})-[:{edge_type} {{listed_by_group: true}}]->(g)",
             crowd=crowd,
         )
     ).consume()
@@ -330,12 +516,17 @@ async def seed_crowd(tx: Any, candidates: int, crowd: int) -> None:
 @pytest.mark.asyncio
 @pytest.mark.parametrize("statistics", ["fresh", "stale", "resampled"])
 @pytest.mark.parametrize(
-    ("step", "candidates", "scans_first"),
-    [(split_step, CANDIDATES, True), (withdraw_step, CANDIDATES, True), (retract_step, RETRACTED, False)],
-    ids=["split", "withdrawal", "retraction"],
+    ("step", "candidates", "scans_first", "edge_type"),
+    [
+        (split_step, CANDIDATES, True, "MEMBER_OF"),
+        (withdraw_step, CANDIDATES, True, "MEMBER_OF"),
+        (withdraw_taught_step, CANDIDATES, True, "TAUGHT"),
+        (retract_step, RETRACTED, False, "MEMBER_OF"),
+    ],
+    ids=["split", "withdrawal", "withdrawal-of-another-type", "retraction"],
 )
 async def test_no_statement_reads_the_graph_once_per_candidate(
-    neo4j_driver: AsyncDriver, step: Any, candidates: int, scans_first: bool, statistics: str
+    neo4j_driver: AsyncDriver, step: Any, candidates: int, scans_first: bool, edge_type: str, statistics: str
 ) -> None:
     """200 candidates in a group with 5,000 other members, whatever Neo4j knew when it planned.
 
@@ -349,18 +540,17 @@ async def test_no_statement_reads_the_graph_once_per_candidate(
     await run(neo4j_driver, "CALL db.clearQueryCaches()")
     if statistics == "stale":
         async with neo4j_driver.session(database="neo4j") as session, await session.begin_transaction() as tx:
-            await seed_crowd(tx, 4, 0)
+            await seed_crowd(tx, 4, 0, edge_type)
             await tx.commit()
         async with neo4j_driver.session(database="neo4j") as session, await session.begin_transaction() as tx:
             primed = ProfiledTx(tx)
             await step(primed, 4)
-            assert len(primed.profiles) > 3  # every statement is planned and cached
             await tx.rollback()
         await run(neo4j_driver, "MATCH (n) DETACH DELETE n")
 
     async with neo4j_driver.session(database="neo4j") as session:
         async with await session.begin_transaction() as tx:
-            await seed_crowd(tx, CANDIDATES, CROWD)
+            await seed_crowd(tx, CANDIDATES, CROWD, edge_type)
             await tx.commit()
         if statistics == "resampled":
             await (await session.run("CALL db.resampleOutdatedIndexes()")).consume()
@@ -369,6 +559,8 @@ async def test_no_statement_reads_the_graph_once_per_candidate(
             profiled = ProfiledTx(tx)
             await step(profiled, CANDIDATES)
             await tx.commit()
+    if statistics == "stale":
+        assert len(primed.profiles) == len(profiled.profiles)  # every statement was planned and cached
 
     for position, (hits, names) in enumerate(profiled.profiles):
         print(f"{statistics} statement {position}: {hits} db hits for {candidates} candidates, {names}")

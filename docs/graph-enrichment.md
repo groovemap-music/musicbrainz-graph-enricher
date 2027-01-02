@@ -414,7 +414,12 @@ requeued behind the signal is not yet applied, so the signal is requeued behind 
 the sweep still ran first, the redelivered record writes its node back.
 
 The sweep runs in chunks of 1000. Each chunk write-locks its candidates and re-reads their stamps
-before changing anything, so a concurrent write that stamps a candidate keeps it. A failure
+before changing anything, so a concurrent write that stamps a candidate keeps it. A chunk of
+relationships, of any type, locks the artists at both ends first and the edges after them, in the
+order of the [startup split](#startup-split), because every type joins two artists. It so deadlocks
+less often with a Discogs write, which holds artists and then wants the edge. It still can, with a
+writer that locks the same artists in another order; Neo4j then fails one transaction and its retry
+runs it again. A failure
 requeues the signal and the sweep runs again; it is idempotent. A signal whose `version` is not a
 dump version is acknowledged without a sweep. `entities_withdrawn` and `relationships_withdrawn`
 count what it removed.
