@@ -319,6 +319,26 @@ no `ISSUED_ON` edge from any catalog still reaches it and nothing but its own `I
 touches it. A medium Discogs, or another release, still uses is never pruned, and `MediaFamily`
 nodes never are. Orphans left by releases processed before this rule are not swept retroactively.
 
+The orphan check runs once per medium a release dropped, and stays cheap. Profiled on Neo4j 2026
+with fresh, stale and resampled statistics, beside 5,000 other `ISSUED_ON` edges, the statement that
+holds it took 2,544 to 3,348 db hits for 200 dropped media, 180 of them still in use. It took 18
+for one medium that 5,000 other releases use, because the check stops at the first edge that keeps
+the medium.
+
+Every statement that matches a node by its id tells Neo4j to seek it (`USING INDEX SEEK`), on every
+label and on both write paths. Without the hint the plan follows the statistics of the moment. In
+one of two runs on the same graph, the two statements that lock a release's media read the whole
+index of `Release` ids for a single message: 5,182 db hits for 5,181 releases, and more with every
+release in the graph.
+
+One scan is left. The media summary can read the whole index of `Medium` ids once, when Neo4j
+expects that to cost less than the release's own edges. A hint cannot prevent it, because the
+statement asks for the media that are not in a list, and it does not grow with the catalog: the ids
+come from the canonical taxonomy, which lists 55.
+`tests/integration/test_real_neo4j_statement_plans.py` fails if a plan reads any other index, or a
+label or relationship type, as a whole. Only the withdrawal sweep may read its label, to find what
+is stale.
+
 ## Replays of unchanged data
 
 Every enrichment SET is gated on `mb_hash`, a versioned SHA-256 of exactly what the event

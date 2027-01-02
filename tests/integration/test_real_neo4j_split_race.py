@@ -21,6 +21,7 @@ from neo4j import AsyncDriver, AsyncGraphDatabase, AsyncManagedTransaction
 import brainzgraphinator.brainzgraphinator as service
 from brainzgraphinator import _projections
 from tests.discogs_memberships import discogs_artist, discogs_write, discogs_write_artists
+from tests.profiled_tx import Buffered, ProfiledTx
 
 
 if TYPE_CHECKING:
@@ -96,23 +97,6 @@ class PausedTx:
         self.started.set()
         await asyncio.sleep(1)  # Time for the write to take the locks it can get.
         return Buffered(rows, summary)
-
-
-class Buffered:
-    """A result already read from the server."""
-
-    def __init__(self, rows: list[Any], summary: Any) -> None:
-        self.rows, self.summary = rows, summary
-
-    async def single(self) -> Any:
-        return self.rows[0] if self.rows else None
-
-    async def consume(self) -> Any:
-        return self.summary
-
-    async def __aiter__(self) -> Any:
-        for row in self.rows:
-            yield row
 
 
 @pytest.mark.asyncio
@@ -433,27 +417,6 @@ async def test_two_withdrawals_and_many_discogs_writers_together_leave_what_disc
 
     assert await memberships(neo4j_driver) == expected
     report_retries(caplog)
-
-
-class ProfiledTx:
-    """A transaction that profiles each statement and keeps its database hits and plan operators."""
-
-    def __init__(self, tx: AsyncManagedTransaction) -> None:
-        self.tx = tx
-        self.profiles: list[tuple[int, list[str]]] = []
-
-    async def run(self, query: str, **parameters: Any) -> Buffered:
-        result = await self.tx.run("PROFILE " + query, **parameters)
-        rows = [record async for record in result]
-        summary = await result.consume()
-        operators, pending = [], [summary.profile]
-        while pending:
-            operator = pending.pop()
-            operators.append(operator)
-            pending.extend(operator.get("children", []))
-        hits = sum(operator.get("dbHits", 0) for operator in operators)
-        self.profiles.append((hits, [operator["operatorType"].split("@")[0] for operator in operators]))
-        return Buffered(rows, summary)
 
 
 @pytest.mark.asyncio

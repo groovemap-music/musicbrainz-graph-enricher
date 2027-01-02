@@ -67,6 +67,7 @@ async def neo4j_driver() -> AsyncDriver:
     )
     await driver.verify_connectivity()
     await run(driver, "MATCH (n) DETACH DELETE n")
+    await run(driver, "CREATE CONSTRAINT release_id IF NOT EXISTS FOR (n:Release) REQUIRE n.id IS UNIQUE")
     await run(driver, "CREATE CONSTRAINT medium_id IF NOT EXISTS FOR (n:Medium) REQUIRE n.id IS UNIQUE")
     await run(driver, "CREATE CONSTRAINT family_name IF NOT EXISTS FOR (n:MediaFamily) REQUIRE n.name IS UNIQUE")
     await run(driver, "CREATE (:Release {id: 'r1'}), (:Release {id: 'r2'}), (:Release {id: 'r3'})")
