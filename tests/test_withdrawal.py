@@ -855,3 +855,11 @@ def test_only_a_whole_non_negative_count_for_the_stream_is_an_expected_count(rec
 def test_the_share_guard_refuses_only_past_both_the_floor_and_the_share(withdrawn: int, held: int, refused: bool) -> None:
     with patch.object(service, "WITHDRAWAL_SHARE_FLOOR", 100), patch.object(service, "WITHDRAWAL_MAX_SHARE", 0.05):
         assert service._exceeds_share(withdrawn, held) is refused
+
+
+def test_every_subquery_has_a_variable_scope_clause() -> None:
+    """Neo4j deprecates `CALL { WITH x ... }` for `CALL (x) { ... }`, and the driver's notices are hidden in the service."""
+    for path in Path(_projections.__file__).parent.glob("*.py"):
+        assert not re.findall(r"\bCALL\s*\{", path.read_text()), path
+    for query in (_projections.LOCK_MEDIA_MEDIUMS_CYPHER, _projections._ambiguity_cypher("Artist", ["mbid"])):
+        assert re.search(r"\bCALL \(\w+\) \{ ", query), query

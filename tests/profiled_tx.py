@@ -27,18 +27,20 @@ class Buffered:
 
 
 class ProfiledTx:
-    """A transaction that profiles each statement and keeps its database hits and plan operators."""
+    """A transaction that profiles each statement and keeps its database hits, plan operators and deprecation notices."""
 
     def __init__(self, tx: AsyncManagedTransaction | AsyncTransaction) -> None:
         self.tx = tx
         self.profiles: list[tuple[int, list[str]]] = []
         self.operators: list[list[tuple[str, int, str]]] = []  # per statement: each operator's name, hits and details
         self.plans: list[str] = []  # per statement: its text, then one line per operator with hits, rows and details
+        self.deprecations: list[tuple[str, str]] = []  # each deprecation notice: the statement and what Neo4j says about it
 
     async def run(self, query: str, **parameters: Any) -> Buffered:
         result = await self.tx.run("PROFILE " + query, **parameters)
         rows = [record async for record in result]
         summary = await result.consume()
+        self.deprecations += [(query, s.status_description) for s in summary.gql_status_objects if s.raw_classification == "DEPRECATION"]
         operators, pending, lines = [], [(summary.profile, 1)], [query]
         while pending:
             operator, depth = pending.pop()

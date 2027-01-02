@@ -11,9 +11,10 @@ Discogs identifier are deliberately skipped.
 It provides the RabbitMQ broker, the Neo4j graph and the other services this one depends on, and
 runs this service from the published image. This section is for working on the enricher itself.
 
-Published image: `ghcr.io/groovemap-music/musicbrainz-graph-enricher`, one tag per release
-(`v<version>`, for example `v0.6.1`; the release workflow publishes no `latest` tag). Pin the
-multi-platform index digest in production.
+Published image:
+[`ghcr.io/groovemap-music/musicbrainz-graph-enricher`](https://github.com/groovemap-music/musicbrainz-graph-enricher/pkgs/container/musicbrainz-graph-enricher),
+one tag per release (`v<version>`; the release workflow publishes no `latest` tag). The link lists
+the tags. Pin the multi-platform index digest in production.
 
 ### See it work: `just demo`
 
@@ -131,7 +132,9 @@ read directly from the environment.
 
 Run `musicbrainz-graph-enricher --help` for every setting with its default and meaning, and `--version` for the package version; both exit `0` without starting the service. An unknown argument exits `2` with usage.
 
-Every setting is validated before the `STARTUP_DELAY` wait, and every problem is reported together: a missing `NEO4J_HOST`, `NEO4J_USERNAME` or `NEO4J_PASSWORD`, an unreadable `_FILE` secret, or a bad numeric value exits with status `2` straight away. Numeric rules: delays and timeouts must be integers of at least `0`, intervals and `NEO4J_BATCH_SIZE` integers of at least `1`, `NEO4J_BATCH_LINGER` a number of at least `0`, `HEALTH_PORT` an integer from `1` to `65535`. Each bad value is logged as one line naming the variable, the value and the expected form, with no traceback:
+Every setting is validated before the `STARTUP_DELAY` wait, and every problem is reported together: a missing `NEO4J_HOST`, `NEO4J_USERNAME` or `NEO4J_PASSWORD`, an unreadable `_FILE` secret, or a bad numeric value exits with status `2` straight away. Numeric rules: delays and timeouts must be integers of at least `0`, intervals and `NEO4J_BATCH_SIZE` integers of at least `1`, `NEO4J_BATCH_LINGER` a number of at least `0`, `HEALTH_PORT` an integer from `1` to `65535`. Each bad value is logged as one line naming the variable, the value and the expected form, with no traceback.
+
+Consumer timing, exchange prefix and log files:
 
 | Variable | Default | Purpose |
 | --- | ---: | --- |
@@ -330,7 +333,7 @@ so it starts with the package name.
 
 ## Archived spike
 
-The MusicBrainz tag-mapping spike (verdict: GO for an offline reviewed lookup) now lives in the design repository at [`docs/spikes/mb-tag-mapping`](https://github.com/groovemap-music/design/tree/main/docs/spikes/mb-tag-mapping). Its last commit in this repository is `bff27ea`. The link resolves once design's epic is on main.
+The MusicBrainz tag-mapping spike (verdict: GO for an offline reviewed lookup) now lives in the design repository at [`docs/spikes/mb-tag-mapping`](https://github.com/groovemap-music/design/tree/main/docs/spikes/mb-tag-mapping). Its last commit in this repository is `bff27ea`.
 
 ## License
 

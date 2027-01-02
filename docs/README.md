@@ -9,5 +9,5 @@
 - [Release compliance](release-compliance.md): validation and publication boundaries
 - [History rewrite approval gate](history-rewrite-gate.md): private-history sanitation procedure
 
-Historical implementation plans and migration recipes are preserved in the private
-`planning-archive` repository rather than this future-public repository.
+Historical implementation plans and migration recipes are kept in a private archive, not in this
+repository.

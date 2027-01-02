@@ -241,6 +241,7 @@ def assert_cost(profiled: ProfiledTx, candidates: int) -> None:
       the limit on the whole statement would not notice.
     - The sweep looks for its candidates by reading the label, once per chunk. It has no ids to seek.
     """
+    assert not profiled.deprecations
     assert len(medium_ids()) < CANDIDATES  # the taxonomy is still small; if it is not, reconsider the scan
     media = candidates + 2  # and `popular` and `kept`
     for position, ((hits, names), operators, plan) in enumerate(zip(profiled.profiles, profiled.operators, profiled.plans, strict=True)):
@@ -301,3 +302,12 @@ async def test_the_other_batch_statements_cost_what_their_records_do(
 ) -> None:
     """The artists all join one group that has 5,000 other members."""
     assert_cost(await profile(neo4j_driver, seed, step, candidates, statistics), candidates)
+
+
+@pytest.mark.asyncio
+async def test_a_deprecated_statement_is_noticed(neo4j_driver: AsyncDriver) -> None:
+    """`assert_cost` finds no deprecation notice in the service's statements; this is what one looks like."""
+    async with neo4j_driver.session(database="neo4j") as session, await session.begin_transaction() as tx:
+        profiled = ProfiledTx(tx)
+        await profiled.run("UNWIND [1] AS x CALL { WITH x RETURN x + 1 AS y } RETURN y")
+        assert profiled.deprecations
