@@ -1,1 +1,8 @@
+title = "groovemap musicbrainz graph enricher"
 
+# gitleaks reads this file instead of its built-in rules, so without [extend] it loads zero rules and
+# `just secret-scan` can report nothing. tests/test_secret_scan.py keeps the rules on.
+# No allowlist: the history and the tree are clean under the default rules. Give any future entry one
+# narrow path and the reason for it.
+[extend]
+useDefault = true
