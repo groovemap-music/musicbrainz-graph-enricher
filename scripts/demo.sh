@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # `just demo`: throwaway local Neo4j + RabbitMQ, two seeded nodes, one fixture event.
 # Pulls nothing: both images must already be present (override with DEMO_NEO4J_IMAGE /
-# DEMO_RABBITMQ_IMAGE; a bare image ID works). Everything is loopback-only and removed on exit.
+# DEMO_RABBITMQ_IMAGE; a bare image ID works). Every port is loopback-only, and when this returns the
+# service has exited and the containers are removed.
 set -euo pipefail
 
 neo4j_image="${DEMO_NEO4J_IMAGE:-neo4j:2026-community@sha256:dbc377fb9cd8fe8dabc19d3041b197d5ca0ef8bae514cea175b8df265e5b7a76}"
@@ -12,16 +13,30 @@ neo4j_name="gm-enricher-demo-neo4j-${suffix}"
 rabbit_name="gm-enricher-demo-rabbitmq-${suffix}"
 service_pid=""
 
+missing=()
 for image in "${neo4j_image}" "${rabbit_image}"; do
-    if ! docker image inspect "${image}" >/dev/null 2>&1; then
-        echo "ERROR image ${image} is not present locally; this demo never pulls." >&2
-        echo "Set DEMO_NEO4J_IMAGE / DEMO_RABBITMQ_IMAGE to images you already have." >&2
-        exit 2
-    fi
+    docker image inspect "${image}" >/dev/null 2>&1 || missing+=("${image}")
 done
+if (( ${#missing[@]} > 0 )); then
+    echo "ERROR this demo never pulls, and not every image it needs is present locally. Run:" >&2
+    printf '    docker pull %s\n' "${missing[@]}" >&2
+    echo "or set DEMO_NEO4J_IMAGE / DEMO_RABBITMQ_IMAGE to images you already have." >&2
+    exit 2
+fi
+
+stop_service() {
+    [[ -n "${service_pid}" ]] || return 0
+    kill "${service_pid}" 2>/dev/null || true
+    for _attempt in $(seq 1 150); do  # it finishes its deliveries first; give it 30 seconds
+        kill -0 "${service_pid}" 2>/dev/null || break
+        sleep 0.2
+    done
+    kill -KILL "${service_pid}" 2>/dev/null || true
+    wait "${service_pid}" 2>/dev/null || true
+}
 
 cleanup() {
-    if [[ -n "${service_pid}" ]]; then kill "${service_pid}" 2>/dev/null || true; fi
+    stop_service
     docker rm --force --volumes "${neo4j_name}" "${rabbit_name}" >/dev/null 2>&1 || true
 }
 trap cleanup EXIT
@@ -62,7 +77,7 @@ uv run python scripts/demo.py seed
 NEO4J_HOST="${NEO4J_URI}" RABBITMQ_HOST=127.0.0.1 RABBITMQ_PORT="${rabbit_port}" \
     RABBITMQ_USERNAME=groovemap RABBITMQ_PASSWORD="${password}" \
     STARTUP_DELAY=0 LOG_FILE= PROFILING_LOG_FILE= HEALTH_PORT=18001 \
-    "${python}" -m brainzgraphinator.brainzgraphinator >/dev/null 2>&1 &
+    "${python}" scripts/demo.py serve >/dev/null 2>&1 &
 service_pid=$!
 
 # The service declares and binds its queues at startup; wait for them so the fanout keeps the event.

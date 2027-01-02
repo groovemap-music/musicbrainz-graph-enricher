@@ -11,6 +11,7 @@ import threading
 import time
 from asyncio import run
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -736,8 +737,8 @@ def _contract_lock() -> asyncio.Lock:
     return _contract_state_lock
 
 
-async def _contract_state_write(step: Any) -> Any:
-    """Run one contract-state step in its own write transaction and return its value."""
+async def _write(step: Any) -> Any:
+    """Run one step in its own write transaction and return its value."""
     if graph is None:
         raise RuntimeError("Neo4j driver not initialized")
     value: Any = None
@@ -775,7 +776,7 @@ async def _flush_pending_violations(data_type: str) -> None:
     """Write this stream's pending violations; the caller holds the contract lock. Raises on failure."""
     pending = _pending_violations.get(data_type, set())
     for version in sorted(pending, key=lambda value: value or ""):
-        await _contract_state_write(lambda tx, version=version: _projections.flag_contract_violation(tx, data_type, version))
+        await _write(lambda tx, version=version: _projections.flag_contract_violation(tx, data_type, version))
         pending.discard(version)
         _violation_persisted.add((data_type, version))
 
@@ -795,7 +796,7 @@ async def load_contract_state() -> list[str]:
 
 async def _refresh_block_mirror() -> dict[str, dict[str, Any]]:
     """Reload the health mirror from the persisted state; a violation not yet persisted stays in it."""
-    details: dict[str, dict[str, Any]] = dict(await _contract_state_write(_projections.blocked_details) or {})
+    details: dict[str, dict[str, Any]] = dict(await _write(_projections.blocked_details) or {})
     with _stats_thread_lock:
         pending = {stream for stream, versions in _pending_violations.items() if versions}
         contract_blocked_streams.clear()
@@ -1043,7 +1044,9 @@ async def check_file_completion(data: dict[str, Any], data_type: str, message: A
         # Withdraw what this dump no longer asserts before the stream is marked complete. A
         # failure raises, and the delivery is requeued and swept again: the sweep is idempotent.
         with _signal_in_progress(data_type):
-            await sweep_withdrawn(data_type, data.get("version"), data.get("record_counts"), attempt=broker_handouts(message))
+            await sweep_withdrawn(
+                data_type, data.get("version"), data.get("record_counts"), started_at=data.get("started_at"), attempt=broker_handouts(message)
+            )
 
         # extraction_complete is this type's terminal signal, so it must also
         # (re-)mark the type complete. completed_files is otherwise written only by
@@ -1149,6 +1152,30 @@ async def _sweep_in_chunks(step: Any) -> tuple[int, int, int]:
             return totals[0], totals[1], totals[2]
 
 
+async def _withdraw_stale(read: Any, withdraw: Any) -> tuple[int, int, int]:
+    """Run one pass of the sweep: `read` its stale candidates once, then `withdraw` them in chunks.
+
+    Returns the sums of the two counts `withdraw` returns per chunk, and how many candidates the pass
+    gave up on. Each chunk is a write transaction of its own. The pass reads again only when there may
+    be more: the read was full, or some candidates were not withdrawn, as a rule because they were no
+    longer stale. It gives up when two reads in a row find candidates and none can be withdrawn (see
+    "Withdrawal sweep" in `_projections`).
+    """
+    first = second = fruitless = 0
+    while True:
+        found = await _read(lambda tx: read(tx, limit=_projections.WITHDRAWAL_READ))
+        gone = 0
+        for start in range(0, len(found), _projections.WITHDRAWAL_CHUNK):
+            chunk = found[start : start + _projections.WITHDRAWAL_CHUNK]
+            counts = await _write(lambda tx, chunk=chunk: withdraw(tx, candidates=chunk))
+            first, second, gone = first + counts[0], second + counts[1], gone + sum(counts)
+        if len(found) < _projections.WITHDRAWAL_READ and gone == len(found):
+            return first, second, 0
+        fruitless = 0 if gone else fruitless + 1
+        if fruitless == 2:
+            return first, second, len(found)
+
+
 async def ensure_record_ledger() -> None:
     """Create the applied-record ledger's uniqueness constraints, if absent (startup).
 
@@ -1175,7 +1202,7 @@ async def split_shared_memberships() -> int:
     return split
 
 
-async def sweep_withdrawn(data_type: str, version: Any, record_counts: Any = None, *, attempt: int = 0) -> None:
+async def sweep_withdrawn(data_type: str, version: Any, record_counts: Any = None, *, started_at: Any = None, attempt: int = 0) -> None:
     """Withdraw the MusicBrainz data the completed dump `version` no longer asserts for this stream.
 
     Nodes and artist relationships stamped by an older dump lose their MusicBrainz properties and
@@ -1195,8 +1222,13 @@ async def sweep_withdrawn(data_type: str, version: Any, record_counts: Any = Non
     - when it would withdraw more than `WITHDRAWAL_MAX_SHARE` of the stream's MusicBrainz nodes, or
       of its relationships (and more than `WITHDRAWAL_SHARE_FLOOR` of them).
 
+    A sweep that runs but finds stale data it cannot withdraw is recorded the same way, once it has
+    withdrawn the rest.
+
     Each decision reads the persisted state, so a restart in between does not lift it, and a
-    redelivered signal keeps its decision. The stream stays blocked until a newer dump completes
+    redelivered signal keeps its decision. Once every record is found applied, the run is recorded as
+    complete: a later record of the same dump, and a signal whose extraction started later, belong to
+    its next run, which is decided and swept as a newer dump is. The stream stays blocked until a newer dump completes
     and sweeps; that dump clears it. `WITHDRAWAL_MODE` "false" skips all of this, and "log-only"
     reports what would happen and writes nothing.
     """
@@ -1215,7 +1247,9 @@ async def sweep_withdrawn(data_type: str, version: Any, record_counts: Any = Non
     # A dead letter whose write failed is flushed first; if it still fails, this signal is retried.
     async with _contract_lock():
         await _flush_pending_violations(data_type)
-        gate = await _contract_state_write(lambda tx: _projections.gate_withdrawal(tx, data_type, dump_version, dry_run=dry_run))
+        completed = await _read(lambda tx: _projections.completed_run(tx, data_type))
+        dump_version, already_complete = _projections.signal_run(completed, dump_version, started_at)
+        gate = await _write(lambda tx: _projections.gate_withdrawal(tx, data_type, dump_version, dry_run=dry_run))
         if not dry_run:
             _forget_persisted_violations(data_type)  # the gate closed them; later ones are written again
     if gate is _projections.SweepGate.SKIP_STALE:
@@ -1236,7 +1270,7 @@ async def sweep_withdrawn(data_type: str, version: Any, record_counts: Any = Non
         refusal = _projections.RefusalReason.NO_RECORD_COUNT
     else:
         applied = int(await _read(lambda tx: _projections.count_applied(tx, data_type, dump_version)) or 0)
-        if applied < expected:
+        if applied < expected and not already_complete:
             if attempt < SHORTFALL_REDELIVERIES and not dry_run:
                 logger.warning(
                     "⏳ Requeueing extraction_complete: fewer of its records were applied than it sent",
@@ -1256,6 +1290,11 @@ async def sweep_withdrawn(data_type: str, version: Any, record_counts: Any = Non
                 expected=expected,
                 applied=applied,
             )
+    if refusal is None and not already_complete and not dry_run:
+        # Before the share check: a run too large to sweep was still applied in full, so a corrected
+        # run of the same dump may replace it.
+        started = started_at if isinstance(started_at, str) else None
+        await _write(lambda tx: _projections.complete_run(tx, data_type, dump_version, started))
     if refusal is None:
         plan = await _read(lambda tx: _projections.withdrawal_plan(tx, data_type, dump_version, proven=proven))
         if plan is not None and (_exceeds_share(plan.nodes, plan.nodes_held) or _exceeds_share(plan.relationships, plan.relationships_held)):
@@ -1264,7 +1303,7 @@ async def sweep_withdrawn(data_type: str, version: Any, record_counts: Any = Non
     if refusal is not None:
         if not dry_run:
             async with _contract_lock():
-                await _contract_state_write(lambda tx: _projections.refuse_withdrawal(tx, data_type, dump_version, refusal))
+                await _write(lambda tx: _projections.refuse_withdrawal(tx, data_type, dump_version, refusal))
             await _refresh_block_mirror()
         _log_refusal(data_type, dump_version, refusal.value, dry_run=dry_run, **details)
         return
@@ -1278,27 +1317,44 @@ async def sweep_withdrawn(data_type: str, version: Any, record_counts: Any = Non
     # fails part-way and is redelivered still finds it. Relationships before nodes, for the same
     # reason: the proof is read from the nodes.
     passes = [True, False] if proven else [False]
-    deleted = unclaimed = 0
+    deleted = unclaimed = withdrawn = left = 0
     if data_type == "artists":
         for edge_type in sorted(set(_projections.MB_RELATIONSHIP_MAP.values())):
             for unstamped in passes:
-                gone, kept, _ = await _sweep_in_chunks(
-                    lambda tx, edge_type=edge_type, unstamped=unstamped: _projections.withdraw_stale_relationships(
-                        tx, edge_type, dump_version, unstamped=unstamped
-                    )
+                gone, kept, stuck = await _withdraw_stale(
+                    partial(_projections.stale_relationships, edge_type=edge_type, version=dump_version, unstamped=unstamped),
+                    partial(_projections.withdraw_stale_relationships, edge_type=edge_type, version=dump_version, unstamped=unstamped),
                 )
-                deleted, unclaimed = deleted + gone, unclaimed + kept
-    withdrawn = 0
+                deleted, unclaimed, left = deleted + gone, unclaimed + kept, left + stuck
     for unstamped in passes:
-        count, _, _ = await _sweep_in_chunks(
-            lambda tx, unstamped=unstamped: _projections.withdraw_stale_nodes(tx, data_type, dump_version, unstamped=unstamped)
+        count, _, stuck = await _withdraw_stale(
+            partial(_projections.stale_nodes, data_type=data_type, version=dump_version, unstamped=unstamped),
+            partial(_projections.withdraw_stale_nodes, data_type=data_type, version=dump_version, unstamped=unstamped),
         )
-        withdrawn += count
+        withdrawn, left = withdrawn + count, left + stuck
 
     await _merge_global_stats({"entities_withdrawn": withdrawn, "relationships_withdrawn": deleted + unclaimed})
+    if left:
+        # Requeueing the signal would only find them again. A block shows in health and ends with the
+        # next dump that sweeps to the end, like a refused sweep's.
+        incomplete = _projections.RefusalReason.SWEEP_INCOMPLETE
+        async with _contract_lock():
+            await _write(lambda tx: _projections.refuse_withdrawal(tx, data_type, dump_version, incomplete))
+        await _refresh_block_mirror()
+        logger.error(
+            "❌ The withdrawal sweep did not finish: stale data was found twice and could not be withdrawn",
+            data_type=data_type,
+            version=dump_version,
+            reason=incomplete.value,
+            left=left,
+            nodes=withdrawn,
+            relationships_deleted=deleted,
+            relationships_unclaimed=unclaimed,
+        )
+        return
     if gate is _projections.SweepGate.SWEEP_AND_CLEAR:
         async with _contract_lock():
-            cleared = await _contract_state_write(lambda tx: _projections.lift_contract_block(tx, data_type))
+            cleared = await _write(lambda tx: _projections.lift_contract_block(tx, data_type))
         await _refresh_block_mirror()
         logger.info("✅ A clean dump lifted the stream's withdrawal block", data_type=data_type, version=dump_version, cleared=cleared)
     pruned, _, _ = await _sweep_in_chunks(lambda tx: _projections.prune_applied(tx, data_type, dump_version))
@@ -1485,8 +1541,9 @@ class WriteBatcher:
                 async def tx_fn(tx: Any) -> bool:
                     nonlocal outcome
                     stats = dict.fromkeys(enrichment_stats, 0)
-                    flags = await batch_projection(tx, records, stats)
-                    await _projections.mark_applied(tx, self.data_type, records)
+                    current = await _projections.in_current_run(tx, self.data_type, records)
+                    flags = await batch_projection(tx, current, stats)
+                    await _projections.mark_applied(tx, self.data_type, current)
                     outcome = (flags, stats)
                     return True
 
@@ -1512,8 +1569,9 @@ class WriteBatcher:
                 async def tx_fn(tx: Any) -> bool:
                     for key in stats:
                         stats[key] = 0
-                    written = bool(await self.enrich_fn(tx, item.record, stats))
-                    await _projections.mark_applied(tx, self.data_type, [item.record])
+                    current = await _projections.in_current_run(tx, self.data_type, [item.record])
+                    written = bool(await self.enrich_fn(tx, current[0], stats))
+                    await _projections.mark_applied(tx, self.data_type, current)
                     return written
 
                 await session.execute_write(tx_fn)
@@ -1566,8 +1624,9 @@ async def _write_single(data_type: str, enrich_fn: _projections.Projection, body
             async def tx_fn(tx: Any) -> bool:
                 for key in local_stats:
                     local_stats[key] = 0
-                written = bool(await enrich_fn(tx, body, local_stats))
-                await _projections.mark_applied(tx, data_type, [body])
+                current = await _projections.in_current_run(tx, data_type, [body])
+                written = bool(await enrich_fn(tx, current[0], local_stats))
+                await _projections.mark_applied(tx, data_type, current)
                 return written
 
             started = time.perf_counter()

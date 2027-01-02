@@ -159,7 +159,7 @@ def test_real_neo4j_lane_is_pinned_disposable_and_credential_free() -> None:
 def test_neo4j_scripts_remove_their_anonymous_volumes_on_cleanup() -> None:
     # `docker rm --force` alone keeps the container's anonymous volumes; every disposable Neo4j
     # script must pass --volumes so repeated runs do not fill the host disk.
-    for name in ("test-integration.sh", "bench-batching.sh", "bench-contention.sh"):
+    for name in ("test-integration.sh", "bench-batching.sh", "bench-contention.sh", "bench-sweep.sh"):
         script = (ROOT / "scripts" / name).read_text()
         assert "trap cleanup EXIT" in script, name
         assert 'docker rm --force --volumes "${container}"' in script, name

@@ -129,7 +129,7 @@ async def complete(driver: AsyncDriver, data_type: str, version: str) -> None:
 
 
 async def snapshot(driver: AsyncDriver) -> dict[str, Any]:
-    """The whole graph: every node's and every edge's properties, `mb_updated_at` aside.
+    """The whole graph: every node's and every edge's properties, `mb_updated_at` and the run number of a stamp aside.
 
     Edges are a sorted list, so parallel edges between two nodes (one per catalog) all show.
     """
@@ -138,19 +138,26 @@ async def snapshot(driver: AsyncDriver) -> dict[str, Any]:
         return str(props.get("id", props.get("name")))
 
     def kept(props: dict[str, Any]) -> dict[str, Any]:
-        return {name: value for name, value in props.items() if name != "mb_updated_at"}
+        return {
+            name: service._projections.dump_of(value) if name in ("mb_dump_version", "version") else value
+            for name, value in props.items()
+            if name != "mb_updated_at"
+        }
 
     # The enricher's own per-stream bookkeeping (see _projections.CONTRACT_STATE_LABEL) is not catalog data.
     nodes = await run(driver, f"MATCH (n) WHERE NOT n:{service._projections.CONTRACT_STATE_LABEL} RETURN labels(n)[0] AS label, properties(n) AS p")
     edges = await run(driver, "MATCH (a)-[r]->(b) RETURN properties(a) AS a, type(r) AS t, properties(b) AS b, properties(r) AS p")
     return {
         "nodes": {(row["label"], key(row["p"])): kept(row["p"]) for row in nodes},
-        "edges": sorted(((key(row["a"]), row["t"], key(row["b"]), sorted(row["p"].items())) for row in edges), key=repr),
+        "edges": sorted(((key(row["a"]), row["t"], key(row["b"]), sorted(kept(row["p"]).items())) for row in edges), key=repr),
     }
 
 
 async def assert_replay_changes_nothing(driver: AsyncDriver, batched: bool, data_type: str, version: str, *bodies: dict[str, Any]) -> None:
-    """Replaying a dump's records and its end-of-dump signal leaves the graph exactly as it was."""
+    """Replaying a dump's records and its end-of-dump signal changes no data.
+
+    Once the dump is complete a replay counts as its next run, which only the stamps show.
+    """
     before = await snapshot(driver)
     if bodies:
         await deliver(driver, batched, data_type, *bodies)

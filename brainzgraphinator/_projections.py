@@ -355,9 +355,42 @@ DUMP_VERSION_SHAPE = _match_keys.DUMP_VERSION_SHAPE
 dump_version_of = _match_keys.dump_version_of
 
 
+# One dump can be extracted more than once: the usual way to ship a producer fix, such as a corrected
+# Discogs link, is to run the same dump again. A run that came after a completed one must be able to
+# replace what that one wrote, while two entities that claim one node within a run stay ambiguous. So
+# a later run counts as a dump of its own, just newer than the run before it: its version is the
+# dump's with a run number behind a `+`, `20261201`, `20261201+001`, `20261201+002`. `+` sorts before
+# `-` and every digit, so string order still is the order of runs and dumps: after every earlier run,
+# before `20261201-000000` and before the next day. Everything here that compares versions (the
+# stamps, the ambiguity, the sweep, the ledger) then treats a run as it treats a dump.
+#
+# The messages do not say which run they belong to. A run is complete when its extraction_complete
+# found every record it counts in the applied-record ledger and no dead letter (`complete_run`,
+# recorded on the stream's state node). A record of a completed dump belongs to the next run.
+RUN_SEPARATOR = "+"
+
+
+class RunVersion(str):
+    """A dump version this service numbered itself. A message cannot carry one: its value is a plain `str`."""
+
+    __slots__ = ()
+
+
+def dump_of(version: str) -> str:
+    """The dump a run's version belongs to."""
+    return version.partition(RUN_SEPARATOR)[0]
+
+
+def next_run(version: str) -> str:
+    """The version of the run after `version`'s."""
+    dump, _, number = version.partition(RUN_SEPARATOR)
+    return f"{dump}{RUN_SEPARATOR}{int(number or 0) + 1:03d}"
+
+
 def record_dump_version(record: dict[str, Any]) -> str | None:
-    """Return the dump version a record is ordered and stamped by, or `None` when it has no usable one."""
-    return dump_version_of(record.get("dump_version"))
+    """Return the version a record is ordered and stamped by, or `None` when it has no usable one."""
+    version = record.get("dump_version")
+    return str(version) if isinstance(version, RunVersion) else dump_version_of(version)
 
 
 def _is_newer(var: str, version: str) -> str:
@@ -549,6 +582,8 @@ class Match(StrEnum):
 #     .blocked_version        the newest dump whose extraction_complete skipped the sweep
 #     .blocked_reason         why it skipped: a `RefusalReason`
 #     .gated_version, .gate   the newest extraction_complete decided, and what was decided
+#     .completed_version      the newest run this service applied in full (see `RunVersion`)
+#     .completed_started_at   when its extraction started, as its extraction_complete says
 #
 # A signal the dead letters let through can still be refused (see `RefusalReason`): it is then
 # recorded the same way, so a redelivery of it reuses the refusal and a clean newer dump lifts it.
@@ -607,6 +642,78 @@ LIFT_CONTRACT_BLOCK = (
 )
 
 
+COMPLETED_RUN = (
+    f"MATCH (s:{CONTRACT_STATE_LABEL} {{stream: $stream}}) WHERE s.completed_version IS NOT NULL "
+    "RETURN s.completed_version AS completed_version, s.completed_started_at AS completed_started_at ORDER BY completed_version DESC LIMIT 1"
+)
+COMPLETE_RUN = (
+    f"MATCH (s:{CONTRACT_STATE_LABEL} {{stream: $stream}}) WHERE s.completed_version IS NULL OR s.completed_version < $version "
+    "SET s.completed_version = $version, s.completed_started_at = $started_at"
+)
+
+
+class CompletedRun(NamedTuple):
+    """The newest run of a stream that this service applied in full."""
+
+    version: str
+    started_at: str | None
+
+
+async def completed_run(tx: Any, data_type: str) -> CompletedRun | None:
+    row = await (await tx.run(COMPLETED_RUN, stream=data_type)).single()
+    version = row.get("completed_version") if row else None
+    return CompletedRun(version, row.get("completed_started_at")) if isinstance(version, str) else None
+
+
+async def complete_run(tx: Any, data_type: str, version: str, started_at: str | None) -> None:
+    """Record that every record of run `version` was applied; its dump's later records are the next run's."""
+    await (await tx.run(COMPLETE_RUN, stream=data_type, version=version, started_at=started_at)).consume()
+
+
+def run_of(completed: CompletedRun | None, version: str) -> str:
+    """The run a record, or a dead letter, of dump `version` belongs to."""
+    return next_run(completed.version) if completed is not None and dump_of(completed.version) == version else version
+
+
+async def in_current_run(tx: Any, data_type: str, records: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """`records`, those of a completed dump numbered as its next run; read in the caller's transaction.
+
+    A message of a completed run that the broker delivers again cannot be told from one of the next
+    run, and is numbered as that one. See docs/graph-enrichment.md, "Running the same dump again".
+    """
+    completed = await completed_run(tx, data_type)
+    if completed is None:
+        return records
+    numbered = []
+    for record in records:
+        version = record_dump_version(record)
+        run = version if version is None else run_of(completed, version)
+        numbered.append(record if run == version else {**record, "dump_version": RunVersion(run)})
+    return numbered
+
+
+def _instant(value: Any) -> datetime | None:
+    try:
+        found = datetime.fromisoformat(value)
+    except TypeError, ValueError:
+        return None
+    return found if found.tzinfo is not None else found.replace(tzinfo=UTC)
+
+
+def signal_run(completed: CompletedRun | None, version: str, started_at: Any) -> tuple[str, bool]:
+    """The run an extraction_complete of dump `version` closes, and whether that run is already complete.
+
+    Only a signal whose extraction started later than the completed run's closes the next one. Any
+    other is the completed run's own, delivered or sent again (a resumed extraction keeps its start).
+    """
+    if completed is None or dump_of(completed.version) != version:
+        return version, False
+    started, completed_start = _instant(started_at), _instant(completed.started_at)
+    if started is not None and completed_start is not None and started > completed_start:
+        return next_run(completed.version), False
+    return completed.version, True
+
+
 class SweepGate(StrEnum):
     """What a stream's extraction_complete may do, given its persisted contract-violation state."""
 
@@ -622,16 +729,19 @@ SKIPPED_GATES = frozenset({SweepGate.SKIP_VIOLATIONS, SweepGate.SKIP_REPEAT, Swe
 
 
 class RefusalReason(StrEnum):
-    """Why a stream's withdrawal sweep did not run; recorded as `blocked_reason`."""
+    """Why a stream's withdrawal sweep did not run, or did not finish; recorded as `blocked_reason`."""
 
     DEAD_LETTERED = "dead_lettered"  # a record of the dump was rejected or dead-lettered
     NO_RECORD_COUNT = "no_record_count"  # the signal carries no usable record_counts for the stream
     RECORD_COUNT_SHORTFALL = "record_count_shortfall"  # fewer of the dump's records were applied than it sent
     WITHDRAWAL_SHARE = "withdrawal_share"  # it would withdraw more than the configured share of the stream
+    SWEEP_INCOMPLETE = "sweep_incomplete"  # it ran, but some of what it read as stale could not be withdrawn
 
 
 async def flag_contract_violation(tx: Any, data_type: str, version: str | None) -> None:
-    """Record that this stream dead-lettered a record of dump `version` (None: not known)."""
+    """Record that this stream dead-lettered a record of dump `version` (None: not known), against its current run."""
+    if version is not None:
+        version = run_of(await completed_run(tx, data_type), version)
     await tx.run(FLAG_CONTRACT_VIOLATION, stream=data_type, version=version, now=datetime.now(UTC).isoformat())
 
 
@@ -704,7 +814,7 @@ async def gate_withdrawal(tx: Any, data_type: str, version: str, *, dry_run: boo
 
 
 async def refuse_withdrawal(tx: Any, data_type: str, version: str, reason: RefusalReason) -> bool:
-    """Record that dump `version`'s sweep, which `gate_withdrawal` let through, was refused.
+    """Record that dump `version`'s sweep, which `gate_withdrawal` let through, was refused or did not finish.
 
     The stream is then blocked, a redelivery of the signal skips as a repeat, and a clean newer
     dump lifts it. Returns False when a newer signal was decided meanwhile (nothing is written).
@@ -742,7 +852,7 @@ async def lift_contract_block(tx: Any, data_type: str) -> bool:
 # again from scratch.
 #
 # "Same dump" is the node's stamp: a record from a newer dump replaces whatever the node holds, as a
-# re-pointed link should. A record with no usable version counts as one more dump.
+# re-pointed link should, and so does one from a later run of a completed dump (see `RunVersion`). A record with no usable version counts as one more dump.
 
 
 def _ambiguity_cypher(label: str, cleared: list[str]) -> str:
@@ -1519,10 +1629,34 @@ BATCH_PROJECTIONS: dict[str, BatchProjection] = {
 # MusicBrainz entity was deleted, or its link to this Discogs item was removed or re-pointed, or
 # the relation was removed. Its MusicBrainz properties, and its relationships, are withdrawn.
 #
-# Each chunk selects candidates, write-locks them (a no-op property write), then re-reads the
-# predicate under the lock before changing anything, so a write that stamps a candidate concurrently
-# (a requeued record redelivered behind the control event) either commits first and keeps it, or
-# waits for the sweep and then restores it.
+# Nothing indexes `mb_dump_version`, so finding what is stale reads the whole label (or relationship
+# type). A pass therefore reads the stale ids once, without a lock (`stale_nodes`,
+# `stale_relationships`), and works through them in chunks, each in a transaction of its own. When
+# every chunk looked for its own candidates, it read past everything the chunks before had cleaned,
+# and the time grew with the square of the catalog. What it takes now is in docs/graph-enrichment.md,
+# "What a sweep costs".
+#
+# Minutes can pass between the read and a chunk, so the ids are only candidates. Each chunk
+# write-locks its own (a no-op property write) and asks for the predicate again under the lock before
+# it changes anything. A write that stamps a candidate meanwhile (a record of the next dump, or one
+# redelivered behind the control event) either commits first and keeps it, or waits for the chunk and
+# then restores it. A sweep that stops part-way is redelivered and reads again: what was withdrawn is
+# no longer stale, so it finds the rest.
+#
+# What becomes stale after the read was missed by it. Stamps only rise and no record of this dump or a
+# newer one writes an older stamp, so there are two ways:
+# - another replica's startup split moves a stale assertion to a new edge. The candidate then is no
+#   longer stale when its chunk locks it, and a pass that withdrew fewer than it read, reads again;
+# - a record of an older dump, replayed late, stamps a node that has no stamp. That stamp is older than
+#   every later dump too, so the next dump's sweep withdraws it. So it was before, for a record that
+#   came after the last chunk.
+#
+# A candidate that every read returns and no chunk can withdraw (a damaged node without an `id`) would
+# make a pass read for ever. Two reads in a row from which nothing was withdrawn end it, and the sweep
+# is recorded as not finished (`RefusalReason.SWEEP_INCOMPLETE`).
+#
+# A read holds at most `WITHDRAWAL_READ` candidates in memory, and a pass with more reads again once
+# it has withdrawn those.
 #
 # A chunk of relationships locks the artists at both ends first, in the order the startup split
 # describes ("Lock order" there), and the edges only then. Deleting an edge needs its two artists, so
@@ -1567,6 +1701,10 @@ _STAMP_PROPERTIES = ("mb_hash", "mb_updated_at", "mb_dump_version", "mb_ambiguou
 SHARED_EDGE_TYPES = frozenset({"MEMBER_OF"})
 
 WITHDRAWAL_CHUNK = 1000
+# How many candidates one read returns. They wait in memory for their chunk: about 60 bytes a node
+# and 265 a relationship, so at most about 15 MB and 66 MB here, where a million at once would take
+# 57 MB and 264 MB. A pass with more reads again, at the cost of one more scan per 250,000.
+WITHDRAWAL_READ = 250_000
 
 
 def withdrawn_properties(data_type: str) -> list[str]:
@@ -1597,23 +1735,27 @@ async def withdrawal_proven(tx: Any, data_type: str, version: str) -> bool:
     return await result.single() is not None
 
 
-async def withdraw_stale_nodes(tx: Any, data_type: str, version: str, *, unstamped: bool, limit: int = WITHDRAWAL_CHUNK) -> tuple[int, int]:
-    """Withdraw one chunk of this stream's stale nodes; return (candidates, withdrawn).
+async def stale_nodes(tx: Any, data_type: str, version: str, *, unstamped: bool, limit: int) -> list[str]:
+    """Read the ids of up to `limit` stale nodes of this stream, without a lock."""
+    label = WITHDRAWAL_TARGETS[data_type][0]
+    result = await tx.run(
+        f"MATCH (n:{label}) WHERE {_node_predicate('n', unstamped=unstamped)} WITH n LIMIT $limit RETURN n.id AS id", version=version, limit=limit
+    )
+    return [row["id"] async for row in result]
 
-    A release also loses its MusicBrainz media edges, and any medium they leave orphaned.
+
+async def withdraw_stale_nodes(tx: Any, data_type: str, version: str, candidates: list[str], *, unstamped: bool) -> tuple[int, int]:
+    """Withdraw those of `candidates` (a chunk of `stale_nodes`) that are still stale; return (withdrawn, 0).
+
+    The 0 stands where `withdraw_stale_relationships` counts what it only unclaimed. A release also loses its MusicBrainz media edges, and any medium they leave orphaned.
     """
     label = WITHDRAWAL_TARGETS[data_type][0]
-    predicate = _node_predicate("n", unstamped=unstamped)
-    result = await tx.run(
-        f"MATCH (n:{label}) WHERE {predicate} WITH n LIMIT $limit SET n._withdraw_lock = true REMOVE n._withdraw_lock RETURN n.id AS id",
-        version=version,
-        limit=limit,
-    )
-    candidates = [row["id"] async for row in result]
-    if not candidates:
-        return 0, 0
     by_id = f"UNWIND $ids AS id MATCH (n:{label} {{id: id}}) USING INDEX SEEK n:{label}(id) "
-    result = await tx.run(f"{by_id}WHERE {predicate} RETURN n.id AS id", ids=candidates, version=version)
+    result = await tx.run(
+        f"{by_id}SET n._withdraw_lock = true REMOVE n._withdraw_lock WITH n WHERE {_node_predicate('n', unstamped=unstamped)} RETURN n.id AS id",
+        ids=sorted(candidates, key=str),  # artists are locked in this order everywhere (`lock_endpoints`)
+        version=version,
+    )
     ids = [row["id"] async for row in result]
     if ids:
         if data_type == "releases":
@@ -1622,39 +1764,44 @@ async def withdraw_stale_nodes(tx: Any, data_type: str, version: str, *, unstamp
             await tx.run(RELEASE_MEDIA_SUMMARY_BATCH_CYPHER, rows=rows, source=MEDIA_SOURCE)
         removed = ", ".join(f"n.{prop}" for prop in withdrawn_properties(data_type))
         await tx.run(f"{by_id}REMOVE {removed}", ids=ids)
-    return len(candidates), len(ids)
+    return len(ids), 0
+
+
+def _written_edge_type(edge_type: str) -> str:
+    """`edge_type`, if this service writes it: Cypher relationship types cannot be parameters."""
+    if edge_type not in MB_RELATIONSHIP_MAP.values():
+        raise ValueError(f"{edge_type!r} is not a MusicBrainz relationship type")
+    return edge_type
+
+
+async def stale_relationships(tx: Any, edge_type: str, version: str, *, unstamped: bool, limit: int) -> list[tuple[str, str, str]]:
+    """Read up to `limit` stale artist relationships of one type, without a lock, as (element id, source's id, target's id)."""
+    result = await tx.run(
+        f"MATCH (s)-[r:{_written_edge_type(edge_type)}]->(t) WHERE {_edge_predicate('r', unstamped=unstamped)} "
+        "WITH s, r, t LIMIT $limit RETURN elementId(r) AS id, s.id AS source, t.id AS target",
+        version=version,
+        limit=limit,
+    )
+    return [(row["id"], row["source"], row["target"]) async for row in result]
 
 
 async def withdraw_stale_relationships(
-    tx: Any, edge_type: str, version: str, *, unstamped: bool, limit: int = WITHDRAWAL_CHUNK
-) -> tuple[int, int, int]:
-    """Withdraw one chunk of stale artist relationships of one type; return (candidates, deleted, unclaimed).
+    tx: Any, edge_type: str, version: str, candidates: list[tuple[str, str, str]], *, unstamped: bool
+) -> tuple[int, int]:
+    """Withdraw those of `candidates` (a chunk of `stale_relationships`) that are still stale; return (deleted, unclaimed).
 
     An edge this service created is deleted. A shared-type edge it did not create, or cannot tell
     it created (one written before `mb_created` existed), loses only the MusicBrainz claim
     (`source`, the stamp and the owners), unless Discogs holds its own edge beside it: then it is
     deleted too (see `SHARED_EDGE_TYPES`). The artists are locked before the edges (see above).
     """
-    if edge_type not in MB_RELATIONSHIP_MAP.values():
-        raise ValueError(f"{edge_type!r} is not a MusicBrainz relationship type")
-    predicate = _edge_predicate("r", unstamped=unstamped)
-    # Cypher relationship types cannot be parameters; edge_type is restricted to the map.
-    # Read without a lock: an edge lock here would come before the artists'.
-    result = await tx.run(
-        f"MATCH (s)-[r:{edge_type}]->(t) WHERE {predicate} WITH s, r, t LIMIT $limit RETURN elementId(r) AS id, s.id AS source, t.id AS target",
-        version=version,
-        limit=limit,
-    )
-    rows = [(row["id"], row["source"], row["target"]) async for row in result]
-    if not rows:
-        return 0, 0, 0
-    candidates = [edge for edge, _, _ in rows]
-    await lock_endpoints(tx, rows)
+    edge_type, predicate = _written_edge_type(edge_type), _edge_predicate("r", unstamped=unstamped)
+    await lock_endpoints(tx, candidates)
     # From here on each statement asks for the predicate again, under the locks: a write that
     # stamped a candidate since it was read keeps its claim.
     unclaimed = 0
     if edge_type in SHARED_EDGE_TYPES:
-        shared, _ = await shared_memberships(tx, {edge: source for edge, source, _ in rows})
+        shared, _ = await shared_memberships(tx, {edge: source for edge, source, _ in candidates})
         if shared:
             result = await tx.run(_unclaim_cypher(f"{_UNMARKED} AND {predicate}"), ids=shared, version=version)
             unclaimed = int((await result.single())["n"])
@@ -1663,11 +1810,10 @@ async def withdraw_stale_relationships(
         f"MATCH ()-[r:{edge_type}]->() WHERE elementId(r) IN $ids "
         "SET r._withdraw_lock = true REMOVE r._withdraw_lock "
         f"WITH r WHERE {predicate} DELETE r RETURN count(*) AS n",
-        ids=candidates,
+        ids=[edge for edge, _, _ in candidates],
         version=version,
     )
-    deleted = int((await result.single())["n"])
-    return len(candidates), deleted, unclaimed
+    return int((await result.single())["n"]), unclaimed
 
 
 class WithdrawalPlan(NamedTuple):

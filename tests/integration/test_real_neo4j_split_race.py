@@ -255,8 +255,12 @@ async def test_two_splits_and_many_discogs_writers_together_keep_every_membershi
 # ── The withdrawal sweep ─────────────────────────────────────────────────
 
 
-async def withdraw(tx: Any, edge_type: str = "MEMBER_OF") -> tuple[int, int, int]:
-    return await _projections.withdraw_stale_relationships(tx, edge_type, NEW, unstamped=False)
+async def withdraw(tx: Any, edge_type: str = "MEMBER_OF", limit: int = 1000) -> tuple[int, int, int]:
+    """One read and its chunk in one transaction, so that a test can stop between any two of its statements."""
+    found = await _projections.stale_relationships(tx, edge_type, NEW, unstamped=False, limit=limit)
+    if not found:
+        return 0, 0, 0
+    return len(found), *await _projections.withdraw_stale_relationships(tx, edge_type, NEW, found, unstamped=False)
 
 
 @pytest.mark.asyncio
@@ -406,9 +410,7 @@ async def test_two_withdrawals_and_many_discogs_writers_together_leave_what_disc
     async def sweep() -> None:
         while True:
             async with neo4j_driver.session(database="neo4j") as session:
-                found, _, _ = await session.execute_write(
-                    lambda tx: _projections.withdraw_stale_relationships(tx, "MEMBER_OF", NEW, unstamped=False, limit=20)
-                )
+                found, _, _ = await session.execute_write(lambda tx: withdraw(tx, limit=20))
             if not found:
                 return
 

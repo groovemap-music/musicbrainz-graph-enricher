@@ -10,7 +10,7 @@ import asyncio
 import re
 from pathlib import Path
 from typing import Any
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from common import Settlement
@@ -241,7 +241,7 @@ def sweep_rules(*, proven: bool, nodes: list[str], edges: list[str], node_type: 
         ("WHERE n.mb_dump_version < $version RETURN n.id AS id LIMIT 1", [{"id": "old"}] if proven else []),
         (f"MATCH (n:{node_type}) WHERE", take(pending_nodes)),
         (
-            f"UNWIND $ids AS id MATCH (n:{node_type} {{id: id}}) USING INDEX SEEK n:{node_type}(id) WHERE",
+            f"UNWIND $ids AS id MATCH (n:{node_type} {{id: id}}) USING INDEX SEEK n:{node_type}(id) SET n._withdraw_lock",
             lambda p: [{"id": item} for item in p["ids"]],
         ),
         ("DELETE r RETURN count(*)", lambda p: [{"n": len(p["ids"])}]),
@@ -298,14 +298,144 @@ async def test_releases_lose_their_media_with_their_enrichment() -> None:
     assert "n.mb_media_families" in tx.queries("REMOVE n.mbid")[0]
 
 
-async def test_the_sweep_runs_in_chunks_until_one_comes_back_short(monkeypatch: pytest.MonkeyPatch) -> None:
+MASTERS_READ = "MATCH (n:Master) WHERE n.mb_dump_version < $version WITH n LIMIT $limit RETURN n.id"
+
+
+def chunks(tx: ScriptedTx) -> list[list[str]]:
+    """The ids each chunk of the node sweep locked."""
+    return [parameters["ids"] for query, parameters in tx.calls if "SET n._withdraw_lock" in query]
+
+
+async def test_the_sweep_reads_its_candidates_once_and_withdraws_them_in_chunks(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(_projections, "WITHDRAWAL_CHUNK", 2)
+    tx = ScriptedTx(sweep_rules(proven=False, nodes=["1", "2", "3", "4", "5"], edges=[], node_type="Master"))
+    before = service.enrichment_stats["entities_withdrawn"]
+
+    await deliver(service.on_release_group_message, completion("20261201"), tx)
+
+    assert len(tx.queries(MASTERS_READ)) == 1  # one read, however many chunks
+    assert chunks(tx) == [["1", "2"], ["3", "4"], ["5"]]
+    assert service.enrichment_stats["entities_withdrawn"] == before + 5
+
+
+async def test_a_pass_with_more_than_one_read_holds_reads_again_once_it_withdrew_those(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(_projections, "WITHDRAWAL_CHUNK", 2)
+    monkeypatch.setattr(_projections, "WITHDRAWAL_READ", 3)
     tx = ScriptedTx(sweep_rules(proven=False, nodes=["1", "2", "3", "4", "5"], edges=[], node_type="Master"))
 
     await deliver(service.on_release_group_message, completion("20261201"), tx)
 
-    assert len(tx.queries("MATCH (n:Master) WHERE n.mb_dump_version < $version WITH n LIMIT $limit")) == 2  # 5, then 0
-    assert service.enrichment_stats["entities_withdrawn"] >= 5
+    assert [parameters["limit"] for query, parameters in tx.calls if MASTERS_READ in query] == [3, 3]
+    assert chunks(tx) == [["1", "2"], ["3"], ["4", "5"]]
+
+
+class StaleTx(ScriptedTx):
+    """A ScriptedTx over Master nodes and their stamps, whose chunks change what the next read finds."""
+
+    def __init__(self, stamps: dict[str, str]) -> None:
+        super().__init__()
+        self.stamps = stamps
+        self.before_chunk: Any = lambda _number: None
+
+    async def run(self, query: str, **parameters: Any) -> Rows:
+        if "SET n._withdraw_lock" in query:
+            self.before_chunk(len(chunks(self)) + 1)
+        rows = await super().run(query, **parameters)
+        if MASTERS_READ in query or "SET n._withdraw_lock" in query:
+            ids = [key for key in parameters.get("ids", self.stamps) if self.stamps.get(key, "9") < parameters["version"]]
+            return Rows([{"id": key} for key in ids[: parameters.get("limit")]])
+        if "REMOVE n.mbid" in query:
+            for key in parameters["ids"]:
+                del self.stamps[key]
+        return rows
+
+
+async def test_a_node_refreshed_between_the_read_and_its_chunk_is_kept(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(_projections, "WITHDRAWAL_CHUNK", 2)
+    tx = StaleTx(dict.fromkeys("12345", "20261101"))
+    tx.before_chunk = lambda number: tx.stamps.update({"4": "20270101"}) if number == 2 else None
+
+    await deliver(service.on_release_group_message, completion("20261201"), tx)
+
+    assert tx.stamps == {"4": "20270101"}
+    assert len(tx.queries(MASTERS_READ)) == 2  # a candidate was lost, so the pass looks once more
+
+
+async def test_what_becomes_stale_in_place_of_a_lost_candidate_is_withdrawn_too() -> None:
+    """As when another replica's startup split moves a stale assertion to a new edge after the read."""
+    tx = StaleTx({"1": "20261101", "2": "20261101"})
+
+    def moved(number: int) -> None:
+        if number == 1:
+            del tx.stamps["2"]
+            tx.stamps["2b"] = "20261101"
+
+    tx.before_chunk = moved
+    await deliver(service.on_release_group_message, completion("20261201"), tx)
+
+    assert tx.stamps == {}
+    assert chunks(tx) == [["1", "2"], ["2b"]]
+
+
+async def test_a_pass_that_can_withdraw_nothing_ends_and_the_sweep_counts_as_not_finished(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Three damaged nodes come back with every read: the sweep withdraws the rest and says so, instead of reading for ever."""
+    monkeypatch.setattr(_projections, "WITHDRAWAL_CHUNK", 2)
+    damaged = [{"id": None}] * 3
+    pending = ["1", "2", "3"]
+    tx = StateTx(
+        [
+            (_projections.count_applied_query("release-groups"), [{"applied": 0}]),
+            (MASTERS_READ, lambda _parameters: [*damaged, *({"id": key} for key in pending)]),
+            ("SET n._withdraw_lock", lambda parameters: [{"id": key} for key in parameters["ids"] if key]),
+            ("REMOVE n.mbid", lambda parameters: [pending.remove(key) for key in parameters["ids"]] and []),
+        ]
+    )
+    # Blocked by an older dump: a sweep that does not finish must not lift that either.
+    tx.state["release-groups"] = {**StateTx.blank(), "blocked": True}
+    refused: list[Any] = []
+    monkeypatch.setattr(service.logger, "error", lambda message, **details: refused.append((message, details)))
+
+    async with asyncio.timeout(5):
+        result = await deliver(service.on_release_group_message, completion("20261201"), tx)
+
+    assert result.settlement is Settlement.ACK  # a requeue would only find them again
+    assert pending == []
+    assert len(tx.queries(MASTERS_READ)) == 3  # the first withdrew three; the next two nothing
+    [(_, details)] = [entry for entry in refused if "did not finish" in entry[0]]
+    assert (details["data_type"], details["left"], details["nodes"]) == ("release-groups", 3, 3)
+    [(_, recorded)] = [call for call in tx.calls if call[0] == _projections.REFUSE_WITHDRAWAL]
+    assert (recorded["version"], recorded["reason"]) == ("20261201", "sweep_incomplete")
+    assert tx.state["release-groups"]["blocked"] is True
+    assert not tx.queries(_projections.LIFT_CONTRACT_BLOCK)
+
+
+async def test_a_pass_goes_on_while_each_second_read_makes_progress() -> None:
+    rounds = iter([0, 1, 0, 1, 0, 0])
+    read, withdraw = AsyncMock(return_value=["damaged", "x"]), AsyncMock(side_effect=lambda *_args, **_options: (next(rounds), 0))
+
+    with patch.object(service, "graph", graph_with(ScriptedTx())):
+        assert await service._withdraw_stale(read, withdraw) == (2, 0, 2)
+    assert next(rounds, None) is None
+
+
+async def test_a_sweep_that_stops_part_way_finds_the_rest_when_it_is_delivered_again(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(_projections, "WITHDRAWAL_CHUNK", 2)
+    tx = StaleTx(dict.fromkeys("12345", "20261101"))
+
+    def stop(number: int) -> None:
+        if number == 2:
+            raise RuntimeError("the process stops here")
+
+    tx.before_chunk = stop
+    with patch.object(service, "graph", graph_with(tx)), pytest.raises(RuntimeError, match="stops here"):
+        await service.sweep_withdrawn("release-groups", "20261201", {"release-groups": 0})
+    assert sorted(tx.stamps) == ["3", "4", "5"]  # the first chunk was committed
+
+    tx.before_chunk = lambda _number: None
+    tx.calls.clear()
+    await deliver(service.on_release_group_message, completion("20261201"), tx)
+    assert tx.stamps == {}
+    assert chunks(tx) == [["3", "4"], ["5"]]
 
 
 @pytest.mark.parametrize("version", [None, "2026-01", "bench"])
@@ -610,6 +740,8 @@ async def test_the_sweep_waits_for_records_delivered_before_it(monkeypatch: pyte
                 await release.wait()
                 order.append("record")
                 return Rows([{"matched_id": "1", "changed": True, "stale": False}])
+            if query == _projections.COMPLETED_RUN and not release.is_set():
+                return Rows([])  # the record asks which run it belongs to before it is written
             order.append("sweep")
             return Rows([])
 
@@ -652,7 +784,8 @@ async def test_relationship_withdrawal_deletes_every_stale_edge_of_a_type_only_m
     found = [{"id": "e1", "source": "2", "target": "10"}, {"id": "e2", "source": "30", "target": "2"}]
     tx = ScriptedTx([("DELETE r", [{"n": 2}]), (f"MATCH (s)-[r:{edge_type}]->(t) WHERE", found)])
 
-    assert await _projections.withdraw_stale_relationships(tx, edge_type, "20261201", unstamped=False) == (2, 2, 0)
+    edges = await _projections.stale_relationships(tx, edge_type, "20261201", unstamped=False, limit=1000)
+    assert await _projections.withdraw_stale_relationships(tx, edge_type, "20261201", edges, unstamped=False) == (2, 0)
 
     (read, read_parameters), lock_artists, (delete, parameters) = tx.calls
     # The candidates are read without a lock: an edge lock here would come before the artists'.
@@ -688,7 +821,8 @@ async def test_relationship_withdrawal_spares_shared_edges_it_did_not_create() -
         ]
     )
 
-    assert await _projections.withdraw_stale_relationships(tx, "MEMBER_OF", "20261201", unstamped=False) == (4, 2, 1)
+    edges = await _projections.stale_relationships(tx, "MEMBER_OF", "20261201", unstamped=False, limit=1000)
+    assert await _projections.withdraw_stale_relationships(tx, "MEMBER_OF", "20261201", edges, unstamped=False) == (2, 1)
 
     (read, _), lock_artists, lock_edges, (unclaim, unclaimed), (delete, deleted) = tx.calls
     assert "SET " not in read
@@ -706,8 +840,10 @@ async def test_relationship_withdrawal_spares_shared_edges_it_did_not_create() -
 async def test_nothing_to_withdraw_locks_nothing() -> None:
     tx = ScriptedTx()
 
-    assert await _projections.withdraw_stale_relationships(tx, "MEMBER_OF", "20261201", unstamped=False) == (0, 0, 0)
-    assert len(tx.calls) == 1
+    await deliver(service.on_artist_message, completion("20261201"), tx)
+
+    assert tx.queries("WITH s, r, t LIMIT $limit") and tx.queries("WITH n LIMIT $limit")
+    assert not tx.queries("_withdraw_lock") and not tx.queries("_edge_lock") and not tx.queries("_membership_lock")
 
 
 async def test_no_statement_looks_for_a_discogs_edge_once_per_row() -> None:
@@ -715,7 +851,8 @@ async def test_no_statement_looks_for_a_discogs_edge_once_per_row() -> None:
     row = {"id": "e1", "member": "1", "band": "2", "source": "1", "target": "2", "shared": True, "n": 1, "discogs": False, "unmarked": True}
     split, withdrawal, retraction = (ScriptedTx([("MATCH", [row])]) for _ in range(3))
     await _projections.split_shared_memberships(split)
-    await _projections.withdraw_stale_relationships(withdrawal, "MEMBER_OF", "20261201", unstamped=False)
+    edges = await _projections.stale_relationships(withdrawal, "MEMBER_OF", "20261201", unstamped=False, limit=1000)
+    await _projections.withdraw_stale_relationships(withdrawal, "MEMBER_OF", "20261201", edges, unstamped=False)
     await _projections.retract_ambiguous_relationships(retraction, ["1"], "20261201")
 
     for tx in (split, withdrawal, retraction):
@@ -819,16 +956,18 @@ async def test_startup_split_runs_in_chunks_until_one_comes_back_short() -> None
 
 async def test_relationship_withdrawal_refuses_a_type_it_does_not_write() -> None:
     with pytest.raises(ValueError, match="not a MusicBrainz relationship type"):
-        await _projections.withdraw_stale_relationships(ScriptedTx(), "BY", "20261201", unstamped=False)
+        await _projections.stale_relationships(ScriptedTx(), "BY", "20261201", unstamped=False, limit=1000)
+    with pytest.raises(ValueError, match="not a MusicBrainz relationship type"):
+        await _projections.withdraw_stale_relationships(ScriptedTx(), "BY", "20261201", [("e1", "1", "2")], unstamped=False)
 
 
 async def test_a_candidate_restamped_under_the_lock_is_kept() -> None:
-    tx = ScriptedTx([("MATCH (n:Artist) WHERE", [{"id": "1"}])])  # the re-read under the lock finds none
+    tx = ScriptedTx()  # the read under the lock finds none
 
-    assert await _projections.withdraw_stale_nodes(tx, "artists", "20261201", unstamped=False) == (1, 0)
-    assert not tx.queries("REMOVE n.mbid")
-    lock = tx.queries("MATCH (n:Artist) WHERE")[0]
-    assert "SET n._withdraw_lock = true REMOVE n._withdraw_lock" in lock
+    assert await _projections.withdraw_stale_nodes(tx, "artists", "20261201", ["9", "30", "4"], unstamped=False) == (0, 0)
+    [(lock, parameters)] = tx.calls
+    assert lock.index("SET n._withdraw_lock = true REMOVE n._withdraw_lock") < lock.index("WHERE n.mb_dump_version < $version")
+    assert parameters["ids"] == ["30", "4", "9"]  # in the order every artist lock takes
 
 
 @pytest.mark.parametrize(

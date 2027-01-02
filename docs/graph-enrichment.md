@@ -204,7 +204,7 @@ Before this rule, the MERGE set `source` after matching, so a MusicBrainz member
 Discogs edge and relabelled it. At startup, before any consumer starts, the service splits every
 edge in the third row's state: a new `source: 'musicbrainz'`, `mb_created` edge beside it takes
 over its stamp and owners, and the old edge loses its MusicBrainz properties. It runs in chunks of
-1000, locks and re-reads each candidate as the withdrawal sweep does, and logs
+1000, each of which finds its own candidates, locks them and reads them again, and logs
 `relationships_split`; once every edge is split it finds nothing. A failure stops startup. An edge
 without `mb_created` that has a Discogs edge beside it, the table's second row, needs no split: it
 only gets its `mb_created` back.
@@ -336,8 +336,8 @@ expects that to cost less than the release's own edges. A hint cannot prevent it
 statement asks for the media that are not in a list, and it does not grow with the catalog: the ids
 come from the canonical taxonomy, which lists 55.
 `tests/integration/test_real_neo4j_statement_plans.py` fails if a plan reads any other index, or a
-label or relationship type, as a whole. Only the withdrawal sweep may read its label, to find what
-is stale.
+label or relationship type, as a whole. Only the withdrawal sweep may read its label, once per pass,
+to find what is stale.
 
 ## Replays of unchanged data
 
@@ -400,14 +400,16 @@ of them**, whatever the order and batching:
   time each one is seen; a replay of the same dump writes nothing.
 
 "Same dump" is judged against the node's stamp. A record from a newer dump decides again from
-scratch: it is linked, and the verdict is cleared, unless that dump also brings another MBID. A
-record with no usable version counts as one more dump of its own. The MBID briefly written by the
+scratch: it is linked, and the verdict is cleared, unless that dump also brings another MBID. So
+does a record from a later run of a dump that was already complete (see
+[running the same dump again](#running-the-same-dump-again)). A record with no usable version counts as one more dump of its own. The MBID briefly written by the
 first record of an ambiguous dump is removed when the second arrives, so between those two
 deliveries the node may show it. Two records for one node written in separate transactions at the
 same moment can still race on the node, as any two concurrent writes of it can.
 
 Fix the duplicate Discogs link in MusicBrainz to resolve the ambiguity: the next dump then links
-the remaining entity.
+the remaining entity. If the producer chose the link wrongly, fix it there and run the same dump
+again.
 
 ## Dump versions and withdrawal
 
@@ -420,7 +422,8 @@ the same rule as `musicbrainz-sql-loader`'s ordering guard.
 the newest dump that asserted it as `mb_dump_version`. The stamp is written even when the
 payload-hash gate skips the enrichment, and even when the relations digest skips the relationship
 MERGEs, because an unchanged record is still present in the new dump. A replay of the same dump
-still writes nothing.
+writes nothing until that dump is complete; after that it is the dump's next run, and only raises
+the stamps (see [running the same dump again](#running-the-same-dump-again)).
 
 **Ordering.** A record from a dump older than the node's stamp writes nothing: not the node, its
 stamp, its relationships or its media. It is acknowledged and counted as `records_skipped_older`.
@@ -445,9 +448,29 @@ So a MusicBrainz entity that is deleted, or whose Discogs link is removed or re-
 requeued behind the signal is not yet applied, so the signal is requeued behind it (see below); if
 the sweep still ran first, the redelivered record writes its node back.
 
-The sweep runs in chunks of 1000. Each chunk write-locks its candidates and re-reads their stamps
-before changing anything, so a concurrent write that stamps a candidate keeps it. A chunk of
-relationships, of any type, locks the artists at both ends first and the edges after them, in the
+The sweep first reads the ids of everything stale, once per pass and without a lock. A pass is one
+label or relationship type, for older stamps or for data with no stamp at all. It
+then works through the ids in chunks of 1000, each a transaction of its own that write-locks its
+candidates and reads their stamps again before it changes anything:
+
+- **A record refreshes a candidate after the read.** The chunk sees the new stamp under its lock and
+  keeps the node or relationship. If the chunk has the lock first, the record waits and writes it back.
+- **The sweep stops part-way.** Finished chunks stay committed. The signal is delivered again, and the
+  new read finds only what is left.
+- **Something becomes stale after the read.** No record of this dump or a newer one can cause that,
+  because a stamp is never lowered. Two other writes can. Another replica's
+  [startup split](#startup-split) can move a stale membership to a new edge: the candidate is then no
+  longer stale, and a pass that withdrew fewer than it read, reads again. A record of an older dump,
+  replayed late, can stamp a node that has no stamp: the next dump's sweep withdraws it.
+- **A candidate cannot be withdrawn**, such as a damaged node without an `id`. The pass stops once two
+  reads in a row find candidates and none can be withdrawn. The sweep withdraws everything else and is
+  then recorded as [not finished](#when-the-sweep-is-refused).
+- **There is a lot to withdraw.** One read returns at most 250,000 ids, and the pass reads again once it
+  has withdrawn those. The ids wait in the service's memory, at about 60 bytes a node and 265 a
+  relationship: at most about 15 MB and 66 MB, where a million at once would take 57 MB and 264 MB. A
+  million therefore costs four or five reads instead of one (see [what a sweep costs](#what-a-sweep-costs)).
+
+A chunk of relationships, of any type, locks the artists at both ends first and the edges after them, in the
 order of the [startup split](#startup-split), because every type joins two artists. It so deadlocks
 less often with a Discogs artist write, which takes the same order. It still can, with one of the
 writes listed there that lock artists in another order; Neo4j then fails one transaction and its
@@ -455,6 +478,89 @@ retry runs it again. A failure
 requeues the signal and the sweep runs again; it is idempotent. A signal whose `version` is not a
 dump version is acknowledged without a sweep. `entities_withdrawn` and `relationships_withdrawn`
 count what it removed.
+
+### What a sweep costs
+
+Measured in January 2027 with `scripts/bench-sweep.sh` on a GitHub-hosted `ubuntu-24.04` runner (4
+CPUs, 15 GiB of memory; Neo4j Community with a 3 GiB heap and a 6 GiB page cache). A fifth of the
+nodes hold MusicBrainz data, and the stale share is of those. Two runs each, except the 25% case:
+
+| Stream | Nodes | Stale nodes | Whole sweep | One read of every stale node id |
+| --- | ---: | ---: | ---: | ---: |
+| `releases` | 5,000,000 | 10,000 (1%) | 10 to 12 s | 2 s |
+| `releases` | 5,000,000 | 50,000 (5%) | 14 to 15 s | 2 s |
+| `releases` | 19,600,000 | 39,200 (1%) | 38 s | 7 s |
+| `releases` | 19,600,000 | 196,000 (5%) | 57 s | 9 s |
+| `releases` | 19,600,000 | 980,000 (25%), one run | 143 s | 20 s |
+| `artists` | 3,000,000 | 6,000 (1%) | 8 to 10 s | 2 s |
+| `artists` | 3,000,000 | 30,000 (5%) | 11 to 12 s | 2 s |
+| `artists` | 10,300,000 | 20,600 (1%) | 26 s | 5 s |
+| `artists` | 10,300,000 | 103,000 (5%) | 36 to 37 s | 7 s |
+
+5% is the largest share a sweep may withdraw by default; 25% needs a higher
+`MB_WITHDRAWAL_MAX_SHARE`, and its stale ids took four reads. Every stale artist but one also has a
+stale membership, which the sweep deletes; for `artists` the last column includes reading those.
+The record ledger was empty, so counting and pruning it comes on top (see
+[when the sweep is refused](#when-the-sweep-is-refused)).
+
+Much of the time goes to reading the whole label or relationship type: for the share check, for data
+without a stamp and for the stale ids. That happens a fixed number of times per sweep, plus once per
+250,000 stale ids, so the time grows with the catalog and with what is stale, not with their product.
+The benchmark process, which runs the sweep, peaked at 90 to 134 MiB of memory, and at 330 MiB with
+25% stale.
+
+### Running the same dump again
+
+A producer fix, such as a better choice of Discogs link, is normally shipped by extracting the
+current dump again. That second run carries the same `dump_version` as the first, so a stamp that
+held only the dump could not tell "the corrected record replaces the wrong one" from "two entities
+of one dump claim this node". The rule is:
+
+- **Within one run, two entities that claim one Discogs id are ambiguous**, in any order, in any
+  batching, across replicas and however often a message is delivered.
+- **Once a run is complete, a later record of the same dump belongs to the dump's next run**, which
+  counts as newer. It replaces the node's link, as a record of a newer dump would.
+
+The runs are numbered in the stamp: `20261201` for the first, then `20261201+001`, `20261201+002`.
+As strings these sort after every earlier run and before every later dump, so ordering, ambiguity,
+the applied-record ledger and the sweep treat a run exactly as they treat a dump. The second run is
+therefore also counted and swept on its own: what the first run wrote and the second does not assert
+(a wrong link that moved away, and its relationships) is withdrawn when the second completes, under
+the same checks. Like a new dump, a second run raises the stamp of everything it still asserts.
+
+**When a run is complete.** When its `extraction_complete` finds no dead letter of the run and the
+applied-record ledger holds at least as many of its records as `record_counts` says were sent.
+The stream's `(:MusicBrainzEnricherState)` node then records `completed_version` and
+`completed_started_at`, the signal's `started_at`. Every record's transaction reads that node, so all
+replicas number the next run alike. A signal closes the next run only if its `started_at` is later
+than the recorded one. The completed run's own signal, delivered again, repeats its sweep without a
+new count.
+
+**What does not open a new run:**
+
+- A run that was not complete: a dead letter, no count or a shortfall refused it. A corrected re-run
+  of that dump is still the same run, so a changed link is ambiguous and the signal stays refused.
+  The next dump resolves both. A run refused only for `withdrawal_share` was applied in full and
+  does count as complete.
+- `MB_WITHDRAWAL=false` or `log-only`, which record nothing. There, a corrected re-run leaves the
+  node ambiguous until the next dump.
+- A dump completed before this rule was released. Its re-run behaves as before.
+
+**An old message after completion.** Every message of a completed run was applied, but the broker
+delivers one again when its acknowledgement was lost. The messages do not say which run they are
+from, so it counts as one of the next run. Three cases follow:
+
+- No second run comes: the record is already in the graph, and only its stamp rises.
+- It arrives during the corrected run and names the wrong link: the node is **ambiguous**, whichever
+  of the two arrives first. The old message does not win, but the corrected link is missing until
+  the next run or dump. The service logs both MBIDs, as for any ambiguous node.
+- It arrives after the corrected run is complete as well: **it wins**, until the next dump or run.
+  The broker would have to hold the message through the whole second extraction. It hands a message
+  back as soon as the connection that held it closes, so this is not expected, but nothing here
+  rules it out.
+
+Only a run identifier on every record could close the last two. The producer sends `started_at` on
+`extraction_complete` only.
 
 ### When the sweep is refused
 
@@ -467,20 +573,26 @@ full. It is refused when:
 | `no_record_count` | The signal's `record_counts` has no count for the stream. |
 | `record_count_shortfall` | This service applied fewer distinct records of the dump than `record_counts` says the producer sent: records purged from the queue, dead-lettered by the broker's own delivery limit, lost by a producer that failed part-way, or still requeued behind the signal. The signal is first requeued up to 3 times, so records requeued after a transient failure land before it is decided. |
 | `withdrawal_share` | The sweep would withdraw more than `MB_WITHDRAWAL_MAX_SHARE` (default `0.05`) of the stream's nodes holding MusicBrainz data, or of its MusicBrainz artist relationships, and more than `MB_WITHDRAWAL_SHARE_FLOOR` (default `100`) of them. Counted before anything is withdrawn. |
+| `sweep_incomplete` | Not a refusal: the sweep ran and withdrew what it could, but found stale nodes or relationships twice in a row that it could not withdraw. Logged at error level as "The withdrawal sweep did not finish", with the stream and, as `left`, how many the last read found (at most 250,000 per pass). |
 
 A refused sweep withdraws nothing. It is logged at error level ("Refusing the withdrawal sweep",
 with `data_type`, `version`, `reason` and, past the dead-letter check, `expected`, `applied` and
 the counts the share check read), recorded on the stream's `(:MusicBrainzEnricherState)` node
 (`blocked`, `blocked_version`, `blocked_reason`, `gate: skip_refused`), and shown in health as
 `unhealthy` with the stream under `withdrawal_blocked`. The signal is acknowledged and the service
-keeps consuming. A redelivery of the same signal, or a re-published one for the same dump version,
-repeats the decision, also after a restart.
+keeps consuming. A redelivery of the same signal repeats the decision, also after a restart. So does
+one re-published for the same dump, unless the dump was complete and this is the signal of a
+[later run](#running-the-same-dump-again).
 
 How a refusal ends depends on its reason:
 
 - `dead_lettered`, `no_record_count` and `record_count_shortfall` end by themselves: the next dump
   of the stream that is applied in full, with a count for the stream, sweeps (withdrawing what the
   refused dump would have, too) and lifts the block, as a clean dump lifts a dead letter's.
+- `sweep_incomplete` is recorded and shown as a refusal is, and ends with the next dump whose sweep
+  finishes. The same damaged data stops that one too, so repair it first. This lists the nodes without
+  an `id`, for the stream's label: `MATCH (n:Artist) WHERE n.id IS NULL AND n.mb_dump_version IS NOT
+  NULL RETURN elementId(n), n.mbid, n.mb_dump_version`.
 - `withdrawal_share` does **not** end by itself when the removal is genuine. Every node the
   refused dump did not stamp keeps its older stamp, so the next dump finds at least the same stale
   share and is refused again, dump after dump, while stale data stays. It ends by itself only if
