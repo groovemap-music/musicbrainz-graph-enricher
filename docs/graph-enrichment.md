@@ -218,11 +218,23 @@ depending on its statistics it planned this one as a scan of every relationship 
 Each chunk locks the artists of its candidates first and the edges after them. The artists are
 sorted by their `id` property, compared as strings (`'10'` before `'2'`), the order this service's
 relationship writes use. Before, the split locked the edges first and needed the artists when it
-committed, while a Discogs write holds artists and wants the edge, so the two could deadlock. The
-new order means **fewer deadlocks, not none**: a Discogs write locks its own records' artists first
-and then the ones they list, in no fixed order, so when it holds the later of two artists and wants
-the earlier, they can still deadlock. Neo4j then fails one of them, and the retry of its managed
-transaction, which both services use, runs it again. How often that happens also
+committed, while a Discogs write holds artists and wants the edge, so the two could deadlock.
+
+A Discogs artist write takes the same order as of `discogs-graph-enricher` commit `f053977`: it
+first locks every artist it writes or references, sorted the same way. Up to v0.11.3 it locked its
+own records' artists first and then the ones they list, in no fixed order. The shared order means
+**fewer deadlocks, not none**, because some writes still lock artists in another order:
+
+- a Discogs release or master write, which locks the artists it credits in record order;
+- a Discogs artist write that deletes an edge its record no longer lists: it finds the artist at the
+  other end only then, so it can deadlock with another write that withdraws an edge between the same
+  two artists;
+- in another replica of this service, a record batch (its own artists, as delivered), the withdrawal
+  sweep of artist nodes, and the retraction of the edges of an
+  [ambiguous artist](#one-discogs-id-two-musicbrainz-entities).
+
+When one of them holds the later of two artists and wants the earlier, Neo4j fails one side, and the
+retry of its managed transaction, which both services use, runs it again. How often that happens also
 depends on how long a chunk holds its locks, so the split runs three statements under them, or four
 when an edge only needs its mark.
 
@@ -417,9 +429,9 @@ The sweep runs in chunks of 1000. Each chunk write-locks its candidates and re-r
 before changing anything, so a concurrent write that stamps a candidate keeps it. A chunk of
 relationships, of any type, locks the artists at both ends first and the edges after them, in the
 order of the [startup split](#startup-split), because every type joins two artists. It so deadlocks
-less often with a Discogs write, which holds artists and then wants the edge. It still can, with a
-writer that locks the same artists in another order; Neo4j then fails one transaction and its retry
-runs it again. A failure
+less often with a Discogs artist write, which takes the same order. It still can, with one of the
+writes listed there that lock artists in another order; Neo4j then fails one transaction and its
+retry runs it again. A failure
 requeues the signal and the sweep runs again; it is idempotent. A signal whose `version` is not a
 dump version is acknowledged without a sweep. `entities_withdrawn` and `relationships_withdrawn`
 count what it removed.

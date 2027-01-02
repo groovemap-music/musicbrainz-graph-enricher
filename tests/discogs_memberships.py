@@ -4,7 +4,8 @@ contracts/discogs-memberships/v1/contract.json holds them byte for byte from a
 discogs-graph-enricher commit (scripts/pin-discogs-memberships.py). Tests that need Discogs to
 assert or drop a membership call `discogs_write_artists`, never a hand-written stand-in, so the
 withdrawal rules are tested against what Discogs really runs. Only the enricher's upsert of the
-artists themselves is not pinned: `LOCK_RECORDS` takes the node locks it takes, at the same point.
+artists themselves is not pinned: `LOCK_RECORDS` takes the node locks it takes as of that commit, at
+the same point. From f053977 on, the enricher first locks the artists a record lists too, sorted by id.
 """
 
 from __future__ import annotations

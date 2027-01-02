@@ -1524,8 +1524,10 @@ BATCH_PROJECTIONS: dict[str, BatchProjection] = {
 #
 # This means fewer deadlocks, not none, for every type, so the retry of `session.execute_write`
 # stays. What is left is any writer that takes artists in another order:
-# - a Discogs batch (as pinned), which locks its records' artists and the ones they list as listed;
-# - a Discogs prune that deletes Discogs' own edge, which needs the far artist last;
+# - a Discogs release or master write, which locks the artists it credits in record order. Its artist
+#   writes take this order as of discogs-graph-enricher f053977; up to v0.11.3 they had none;
+# - a Discogs prune that deletes Discogs' own edge, which needs the far artist last. The record no
+#   longer lists that artist, so the sorted lock of an artist write does not cover it;
 # - another replica's record batch, which locks its records' artists as delivered, before the sorted
 #   lock of its relations' artists; its node sweep, which locks artists as it finds them; and its
 #   retraction of an ambiguous artist, which locks that artist, its edges, then the far artists.
@@ -1827,11 +1829,17 @@ async def prune_applied(tx: Any, data_type: str, version: str, *, limit: int = P
 # membership points, so two memberships of the same two artists in opposite directions, or two
 # replicas' splits, ask in the same order.
 #
-# This means fewer deadlocks with Discogs, not none. Discogs (as pinned) has no order of its own
-# among artists: its transaction holds its records' nodes first and then locks the artists they
-# list, as listed. When it holds the later of two artists and wants the earlier, the two can still
-# deadlock. Neo4j then fails one side with a TransientError, so the retry stays: run this only
-# through `session.execute_write`, which runs the transaction again.
+# A Discogs artist write takes the same order as of discogs-graph-enricher f053977: it first locks
+# every artist it writes or references, sorted the same way (LOCK_ARTISTS_CYPHER there), so change
+# neither alone. That lock is not one of the pinned statements. The pinned commit is older and, like
+# every release up to v0.11.3, locks its records' artists and then the ones they list, as listed.
+#
+# This means fewer deadlocks, not none. Some writers still take artists in another order: a Discogs
+# release or master write, a Discogs prune that deletes an edge, and three paths of another replica
+# of this service (all listed at the withdrawal sweep, above). When one holds the later of two
+# artists and wants the earlier, the two can deadlock. Neo4j then fails one side with a
+# TransientError, so the retry stays: run this only through `session.execute_write`, which runs the
+# transaction again.
 #
 # A chunk reads unmarked MusicBrainz edges, which an older Discogs enricher also left beside an edge
 # of its own, and only then finds out which are shared (`shared_memberships`). An unmarked edge
