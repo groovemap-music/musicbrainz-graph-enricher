@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import re
+from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock, patch
 
@@ -196,7 +197,7 @@ async def test_unchanged_relations_are_stamped_and_older_artists_skip_them() -> 
     tx = ScriptedTx(
         [
             (
-                "UNWIND $rows AS row MATCH (a:Artist",
+                "UNWIND $rows AS row MATCH (a:Artist {id: row.discogs_id})",
                 lambda p: [{"idx": row["idx"], "changed": False, "stale": row["discogs_id"] == "3", "relations_hash": digest} for row in p["rows"]],
             )
         ]
@@ -209,7 +210,7 @@ async def test_unchanged_relations_are_stamped_and_older_artists_skip_them() -> 
 
     stamps = tx.queries("r.mb_dump_version = row.dump_version")
     assert len(stamps) == 1
-    assert "MATCH (:Artist {id: row.source_id})-[r:MEMBER_OF]->(:Artist {id: row.target_id})" in stamps[0]
+    assert "MATCH (a:Artist {id: row.source_id})-[r:MEMBER_OF]->(b:Artist {id: row.target_id})" in stamps[0]
     assert "WHERE r.source = 'musicbrainz'" in stamps[0]
     # The owner joins an edge another artist already stamped with this dump.
     assert "row.dump_version = r.mb_dump_version AND NOT row.owner IN coalesce(r.mb_owners, [])" in stamps[0]
@@ -239,7 +240,10 @@ def sweep_rules(*, proven: bool, nodes: list[str], edges: list[str], node_type: 
         ("AS held, count(CASE WHEN", [{"held": 0, "stale": 0}]),
         ("WHERE n.mb_dump_version < $version RETURN n.id AS id LIMIT 1", [{"id": "old"}] if proven else []),
         (f"MATCH (n:{node_type}) WHERE", take(pending_nodes)),
-        (f"UNWIND $ids AS id MATCH (n:{node_type} {{id: id}}) WHERE", lambda p: [{"id": item} for item in p["ids"]]),
+        (
+            f"UNWIND $ids AS id MATCH (n:{node_type} {{id: id}}) USING INDEX SEEK n:{node_type}(id) WHERE",
+            lambda p: [{"id": item} for item in p["ids"]],
+        ),
         ("DELETE r RETURN count(*)", lambda p: [{"n": len(p["ids"])}]),
         ("_membership_lock", []),  # every stale edge is marked as this service's own
         ("MATCH (s)-[r:MEMBER_OF]->(t) WHERE", take(pending_edges)),
@@ -730,6 +734,18 @@ async def test_no_statement_looks_for_a_discogs_edge_once_per_row() -> None:
     marked = ScriptedTx([("_retract_lock", [row, {**row, "id": "e2", "shared": False}]), ("_membership_lock", [row])])
     await _projections.retract_ambiguous_relationships(marked, ["1"], "20261201")
     assert marked.calls[-1] == (_projections.DELETE_RETRACTED_CYPHER, {"artists": ["1"], "ids": ["e2"]})
+
+
+def test_every_match_by_id_is_hinted_to_seek() -> None:
+    """Without the hint Neo4j can plan a scan of every id of the label, depending on its statistics."""
+    source = Path(_projections.__file__).read_text()
+    cypher = re.sub(r'"\s*\n\s*f?"', "", source).replace("{{", "{").replace("}}", "}")  # join the literals, unescape the f-strings
+    clauses = re.findall(r"\bMATCH (\(.*?)(?=\b(?:MATCH|WHERE|WITH|SET|REMOVE|UNWIND|MERGE|RETURN)\b|\"|\n)", cypher)
+    by_id = [(clause, *node) for clause in clauses for node in re.findall(r"\((\w*|\{var\}):(\w+|\{label\}) \{id: ", clause)]
+
+    assert len(by_id) == cypher.count(" {id: ") - len(re.findall(r"MERGE \(\w+:[^)]*? \{id: ", cypher))  # none was missed; MERGE takes no hint
+    for clause, variable, label in by_id:
+        assert variable and f"USING INDEX SEEK {variable}:{label}(id) " in clause, clause
 
 
 @pytest.mark.parametrize("edge_type", sorted(set(_projections.MB_RELATIONSHIP_MAP.values())))
