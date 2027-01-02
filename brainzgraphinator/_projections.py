@@ -422,35 +422,38 @@ def _edge_assertion(version: str, owner: str) -> str:
 # Apply operators), and with the statistics of a small or changing graph it planned that as a scan
 # of every relationship: 200 candidates read a graph of 5,200 relationships 200 times. So each
 # statement below has one pattern and no incoming rows: whatever the planner picks, it passes over
-# the relationships at most once per chunk. The index hint makes it start at the members themselves.
+# the relationships at most once per chunk. `USING INDEX SEEK` makes it start at the members
+# themselves; `USING INDEX` would also allow a scan of the whole index. `elementId(r) IN $ids` is a
+# seek only when the pattern has one relationship type: with several, a plan made for a small graph
+# read every node, so a statement over several types starts from its artists too.
 _UNMARKED = f"r.source = '{RELATIONSHIP_SOURCE}' AND r.mb_created IS NULL"
-DISCOGS_MEMBERSHIPS_CYPHER = (
-    "MATCH (s:Artist)-[twin:MEMBER_OF]->(t) USING INDEX s:Artist(id) "
-    "WHERE s.id IN $members AND twin.source IS NULL RETURN DISTINCT s.id AS member, t.id AS band"
-)
-UNMARKED_MEMBERSHIPS_CYPHER = (
-    f"MATCH (s)-[r:MEMBER_OF]->(t) WHERE elementId(r) IN $ids AND {_UNMARKED} RETURN elementId(r) AS id, s.id AS member, t.id AS band"
+LOCK_AND_READ_MEMBERSHIPS_CYPHER = (
+    "MATCH (s:Artist)-[r:MEMBER_OF]->(t) USING INDEX SEEK s:Artist(id) WHERE s.id IN $members "
+    "WITH s, r, t, elementId(r) IN $ids AS candidate "
+    "FOREACH (_ IN CASE WHEN candidate THEN [1] ELSE [] END | SET r._membership_lock = true REMOVE r._membership_lock) "
+    "RETURN elementId(r) AS id, s.id AS member, t.id AS band, r.source IS NULL AS discogs, "
+    f"(candidate AND {_UNMARKED}) AS unmarked"
 )
 UNCLAIM_MEMBERSHIPS_CYPHER = (
     f"MATCH ()-[r:MEMBER_OF]->() WHERE elementId(r) IN $ids AND {_UNMARKED} REMOVE r.source, r.mb_dump_version, r.mb_owners RETURN count(*) AS n"
 )
 
 
-async def shared_memberships(tx: Any, ids: list[str]) -> tuple[list[str], list[str]]:
-    """Sort the unmarked MusicBrainz memberships among the edges `ids` into (shared, beside).
+async def shared_memberships(tx: Any, edges: dict[str, str]) -> tuple[list[str], list[str]]:
+    """Lock the MEMBER_OF `edges` (id to member's artist id) and sort the unmarked MusicBrainz ones into (shared, beside).
 
     A shared edge is the only MEMBER_OF between its artists, so it may hold Discogs' assertion too;
     beside one, Discogs has its own edge. Edges that carry `mb_created`, or are gone, are in neither.
-    The caller holds the edges' locks.
+    One statement locks the edges, reads them again under the lock and reads Discogs' edges beside
+    them, so that the caller's locks are held for as few round trips as possible.
     """
-    if not ids:
-        return [], []
-    edges = [(row["id"], (row["member"], row["band"])) async for row in await tx.run(UNMARKED_MEMBERSHIPS_CYPHER, ids=ids)]
     if not edges:
         return [], []
-    result = await tx.run(DISCOGS_MEMBERSHIPS_CYPHER, members=sorted({member for _, (member, _) in edges}))
-    discogs = {(row["member"], row["band"]) async for row in result}
-    return [edge for edge, ends in edges if ends not in discogs], [edge for edge, ends in edges if ends in discogs]
+    result = await tx.run(LOCK_AND_READ_MEMBERSHIPS_CYPHER, members=sorted(set(edges.values())), ids=sorted(edges))
+    rows = [row async for row in result]
+    discogs = {(row["member"], row["band"]) for row in rows if row["discogs"]}
+    unmarked = [(row["id"], (row["member"], row["band"]) in discogs) for row in rows if row["unmarked"]]
+    return [edge for edge, beside in unmarked if not beside], [edge for edge, beside in unmarked if beside]
 
 
 def _gated_cypher(label: str, var: str, fields: list[tuple[str, str]], *, batch: bool, relations: bool = False) -> str:
@@ -764,15 +767,19 @@ def _ambiguity_cypher(label: str, cleared: list[str]) -> str:
 # written back once the node is no longer ambiguous for the record's dump.
 _ARTIST_EDGE_TYPES = "|".join(sorted(set(MB_RELATIONSHIP_MAP.values())))
 RETRACT_AMBIGUOUS_RELATIONSHIPS_CYPHER = (
-    f"MATCH (a:Artist)-[r:{_ARTIST_EDGE_TYPES}]-(:Artist) USING INDEX a:Artist(id) "
+    f"MATCH (a:Artist)-[r:{_ARTIST_EDGE_TYPES}]-(:Artist) USING INDEX SEEK a:Artist(id) "
     "WHERE a.id IN $ids AND r.source = 'musicbrainz' AND coalesce(r.mb_dump_version, '') <= $version "
     "WITH DISTINCT r "
     "SET r._retract_lock = true REMOVE r._retract_lock "
     "WITH r, startNode(r) AS s, endNode(r) AS t "
     "REMOVE s.mb_relations_hash, t.mb_relations_hash "
-    "RETURN elementId(r) AS id, type(r) IN $shared AS shared"
+    "RETURN elementId(r) AS id, s.id AS member, type(r) IN $shared AS shared"
 )
-DELETE_RETRACTED_CYPHER = f"MATCH ()-[r:{_ARTIST_EDGE_TYPES}]->() WHERE elementId(r) IN $ids AND r.source = '{RELATIONSHIP_SOURCE}' DELETE r"
+DELETE_RETRACTED_CYPHER = (
+    f"MATCH (a:Artist)-[r:{_ARTIST_EDGE_TYPES}]-() USING INDEX SEEK a:Artist(id) "
+    f"WHERE a.id IN $artists AND elementId(r) IN $ids AND r.source = '{RELATIONSHIP_SOURCE}' "
+    "WITH DISTINCT r DELETE r"
+)
 
 
 async def retract_ambiguous_relationships(tx: Any, ids: list[str], version: str) -> None:
@@ -783,12 +790,12 @@ async def retract_ambiguous_relationships(tx: Any, ids: list[str], version: str)
         version=version,
         shared=sorted(SHARED_EDGE_TYPES),
     )
-    edges = [(row["id"], row["shared"]) async for row in result]
-    unclaim, _ = await shared_memberships(tx, [edge for edge, shared in edges if shared])
+    edges = [(row["id"], row["member"], row["shared"]) async for row in result]
+    unclaim, _ = await shared_memberships(tx, {edge: member for edge, member, shared in edges if shared})
     if unclaim:
         await (await tx.run(UNCLAIM_MEMBERSHIPS_CYPHER, ids=unclaim)).consume()
-    if delete := [edge for edge, _ in edges if edge not in set(unclaim)]:
-        await (await tx.run(DELETE_RETRACTED_CYPHER, ids=delete)).consume()
+    if delete := [edge for edge, _, _ in edges if edge not in set(unclaim)]:
+        await (await tx.run(DELETE_RETRACTED_CYPHER, artists=ids, ids=delete)).consume()
 
 
 # Write-lock the artists a relationship write is about to connect, in id order, and read whether
@@ -797,7 +804,7 @@ async def retract_ambiguous_relationships(tx: Any, ids: list[str], version: str)
 # for this write to commit and then retracts what it wrote. Read without the lock, a mark committed
 # between the read and the MERGE would be missed and the edge kept.
 LOCK_ARTIST_ENDPOINTS_CYPHER = (
-    "UNWIND $ids AS id MATCH (n:Artist {id: id}) USING INDEX n:Artist(id) "
+    "UNWIND $ids AS id MATCH (n:Artist {id: id}) USING INDEX SEEK n:Artist(id) "
     "SET n._edge_lock = true REMOVE n._edge_lock "
     "WITH n WHERE n.mb_ambiguous_mbids IS NOT NULL "
     "RETURN n.id AS id, n.mb_dump_version AS stamp"
@@ -1604,8 +1611,8 @@ async def withdraw_stale_relationships(
     shared: list[str] = []
     if edge_type in SHARED_EDGE_TYPES:
         # Under the locks: a write that stamped a candidate meanwhile keeps its claim.
-        still_stale = f"MATCH ()-[r:{edge_type}]->() WHERE elementId(r) IN $ids AND {predicate} RETURN elementId(r) AS id"
-        stale = [row["id"] async for row in await tx.run(still_stale, ids=candidates, version=version)]
+        still_stale = f"MATCH (s)-[r:{edge_type}]->() WHERE elementId(r) IN $ids AND {predicate} RETURN elementId(r) AS id, s.id AS member"
+        stale = {row["id"]: row["member"] async for row in await tx.run(still_stale, ids=candidates, version=version)}
         shared, _ = await shared_memberships(tx, stale)
     if shared:
         result = await tx.run(UNCLAIM_MEMBERSHIPS_CYPHER, ids=shared)
@@ -1819,9 +1826,7 @@ async def split_shared_memberships(tx: Any, *, limit: int | None = None) -> tupl
     candidates = [edge for edge, _, _ in rows]
     artists = sorted({artist for _, *ends in rows for artist in ends})
     await (await tx.run(LOCK_ARTIST_ENDPOINTS_CYPHER, ids=artists)).consume()
-    lock_edges = "MATCH ()-[r:MEMBER_OF]->() WHERE elementId(r) IN $ids SET r._split_lock = true REMOVE r._split_lock"
-    await (await tx.run(lock_edges, ids=candidates)).consume()
-    shared, beside = await shared_memberships(tx, candidates)
+    shared, beside = await shared_memberships(tx, {edge: member for edge, member, _ in rows})
     if beside:
         mark = f"MATCH ()-[r:MEMBER_OF]->() WHERE elementId(r) IN $ids AND {_UNMARKED} SET r.mb_created = true"
         await (await tx.run(mark, ids=beside)).consume()

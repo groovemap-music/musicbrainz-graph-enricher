@@ -7,6 +7,7 @@ scenarios against a real Neo4j.
 from __future__ import annotations
 
 import asyncio
+import re
 from typing import Any
 from unittest.mock import MagicMock, patch
 
@@ -242,9 +243,9 @@ def sweep_rules(*, proven: bool, nodes: list[str], edges: list[str], node_type: 
         ("DELETE r RETURN count(*)", lambda p: [{"n": len(p["ids"])}]),
         (
             "elementId(r) IN $ids AND r.source = 'musicbrainz' AND r.mb_dump_version",
-            lambda p: [{"id": item} for item in p["ids"]],
+            lambda p: [{"id": item, "member": "1"} for item in p["ids"]],
         ),  # re-read under the locks
-        ("r.mb_created IS NULL RETURN elementId(r)", []),  # every stale edge is marked as this service's own
+        ("_membership_lock", []),  # every stale edge is marked as this service's own
         ("MATCH ()-[r:MEMBER_OF]->() WHERE", take(pending_edges)),
     ]
 
@@ -661,11 +662,16 @@ async def test_relationship_withdrawal_spares_shared_edges_it_did_not_create() -
             ("DELETE r", [{"n": 2}]),
             ("REMOVE r.source", [{"n": 1}]),
             (
-                "AND r.mb_created IS NULL RETURN",
-                [{"id": "e2", "member": "1", "band": "2"}, {"id": "e3", "member": "1", "band": "3"}],
+                "_membership_lock",
+                [
+                    {"id": "e1", "member": "1", "band": "4", "discogs": False, "unmarked": False},
+                    {"id": "e2", "member": "1", "band": "2", "discogs": False, "unmarked": True},
+                    {"id": "d2", "member": "1", "band": "2", "discogs": True, "unmarked": False},
+                    {"id": "e3", "member": "1", "band": "3", "discogs": False, "unmarked": True},
+                    {"id": "d9", "member": "1", "band": "9", "discogs": True, "unmarked": False},
+                ],
             ),
-            ("twin.source IS NULL", [{"member": "1", "band": "2"}, {"member": "1", "band": "9"}]),
-            ("$version RETURN elementId(r)", [{"id": "e1"}, {"id": "e2"}, {"id": "e3"}]),
+            ("$version RETURN elementId(r)", [{"id": edge, "member": "1"} for edge in ("e1", "e2", "e3")]),
             ("_withdraw_lock", [{"id": "e1"}, {"id": "e2"}, {"id": "e3"}, {"id": "e4"}]),
         ]
     )
@@ -673,8 +679,7 @@ async def test_relationship_withdrawal_spares_shared_edges_it_did_not_create() -
     assert await _projections.withdraw_stale_relationships(tx, "MEMBER_OF", "20261201", unstamped=False) == (4, 2, 1)
 
     parameters = dict(tx.calls)
-    assert parameters[_projections.UNMARKED_MEMBERSHIPS_CYPHER] == {"ids": ["e1", "e2", "e3"]}
-    assert parameters[_projections.DISCOGS_MEMBERSHIPS_CYPHER] == {"members": ["1"]}
+    assert parameters[_projections.LOCK_AND_READ_MEMBERSHIPS_CYPHER] == {"members": ["1"], "ids": ["e1", "e2", "e3"]}
     # Only e3 is the one edge of its two artists: Discogs may hold it, so it only loses the claim,
     # and then the delete, which asks for `source`, leaves it alone.
     assert parameters[_projections.UNCLAIM_MEMBERSHIPS_CYPHER] == {"ids": ["e3"]}
@@ -685,21 +690,28 @@ async def test_relationship_withdrawal_spares_shared_edges_it_did_not_create() -
 
 async def test_no_statement_looks_for_a_discogs_edge_once_per_row() -> None:
     """Neo4j runs a subquery's plan once per incoming row, and can plan it as a scan of every relationship."""
-    row = {"id": "e1", "member": "1", "band": "2", "shared": True, "n": 1}
+    row = {"id": "e1", "member": "1", "band": "2", "shared": True, "n": 1, "discogs": False, "unmarked": True}
     split, withdrawal, retraction = (ScriptedTx([("MATCH", [row])]) for _ in range(3))
     await _projections.split_shared_memberships(split)
     await _projections.withdraw_stale_relationships(withdrawal, "MEMBER_OF", "20261201", unstamped=False)
     await _projections.retract_ambiguous_relationships(retraction, ["1"], "20261201")
 
     for tx in (split, withdrawal, retraction):
-        assert _projections.DISCOGS_MEMBERSHIPS_CYPHER in tx.queries()
+        assert _projections.LOCK_AND_READ_MEMBERSHIPS_CYPHER in tx.queries()
         for query in tx.queries():
             assert query.count("MATCH ") == 1 and "{ MATCH" not in query and "EXISTS" not in query, query
-            assert "-[r]-" not in query and "-[twin]-" not in query, query  # an untyped edge can scan every type
+            assert "-[r]-" not in query, query  # an untyped edge can scan every type
+            # An element id is a seek only with one relationship type; with more, start from an index seek.
+            assert re.search(r"-\[r:\w+\]-", query) or "USING INDEX SEEK" in query or "[r:" not in query, query
+            assert "USING INDEX" not in query.replace("USING INDEX SEEK", ""), query  # the plain hint allows an index scan
             # Only the ordered artist lock takes rows, and its index hint makes each one a seek.
             assert "UNWIND" not in query or query == _projections.LOCK_ARTIST_ENDPOINTS_CYPHER, query
-    assert "USING INDEX n:Artist(id)" in _projections.LOCK_ARTIST_ENDPOINTS_CYPHER
-    assert "USING INDEX s:Artist(id)" in _projections.DISCOGS_MEMBERSHIPS_CYPHER
+    assert "USING INDEX SEEK n:Artist(id)" in _projections.LOCK_ARTIST_ENDPOINTS_CYPHER
+    assert "USING INDEX SEEK s:Artist(id)" in _projections.LOCK_AND_READ_MEMBERSHIPS_CYPHER
+    # Both are deleted in one pass: the unclaimed edge is not among them.
+    marked = ScriptedTx([("_retract_lock", [row, {**row, "id": "e2", "shared": False}]), ("_membership_lock", [row])])
+    await _projections.retract_ambiguous_relationships(marked, ["1"], "20261201")
+    assert marked.calls[-1] == (_projections.DELETE_RETRACTED_CYPHER, {"artists": ["1"], "ids": ["e2"]})
 
 
 @pytest.mark.parametrize("edge_type", sorted(set(_projections.MB_RELATIONSHIP_MAP.values())))
@@ -722,11 +734,13 @@ async def test_a_shared_membership_is_split_into_one_edge_per_catalog() -> None:
     # Artists 2 and 10 hold two memberships, one in each direction; 2 also has one Discogs holds its
     # own edge beside.
     found = [{"id": "e1", "member": "2", "band": "10"}, {"id": "e2", "member": "10", "band": "2"}, {"id": "e3", "member": "2", "band": "30"}]
-    tx = ScriptedTx([("CREATE (s)", [{"n": 2}]), ("twin.source IS NULL", [{"member": "2", "band": "30"}]), ("RETURN elementId(r)", found)])
+    under_lock = [{**edge, "discogs": False, "unmarked": True} for edge in found]
+    under_lock.append({"id": "d3", "member": "2", "band": "30", "discogs": True, "unmarked": False})
+    tx = ScriptedTx([("CREATE (s)", [{"n": 2}]), ("_membership_lock", under_lock), ("RETURN elementId(r)", found)])
 
     assert await _projections.split_shared_memberships(tx, limit=5) == (3, 2)
 
-    (read, limit), (lock_artists, artists), (lock_edges, edges), reread, twins, (mark, marked), (split, split_edges) = tx.calls
+    (read, limit), (lock_artists, artists), (lock_edges, edges), (mark, marked), (split, split_edges) = tx.calls
     unmarked = "r.source = 'musicbrainz' AND r.mb_created IS NULL"
     # The candidates are read without a lock: an edge lock here would come before the artists'.
     assert f"WHERE {unmarked} WITH s, r, t LIMIT $limit RETURN" in read and limit == {"limit": 5}
@@ -734,10 +748,9 @@ async def test_a_shared_membership_is_split_into_one_edge_per_catalog() -> None:
     # Then the artists, each once and in the order of every relationship write here, whichever way
     # the memberships point; then the edges.
     assert lock_artists == _projections.LOCK_ARTIST_ENDPOINTS_CYPHER and artists == {"ids": ["10", "2", "30"]}
-    assert "SET r._split_lock = true REMOVE r._split_lock" in lock_edges and edges == {"ids": ["e1", "e2", "e3"]}
-    # Re-read under the locks.
-    assert reread == (_projections.UNMARKED_MEMBERSHIPS_CYPHER, {"ids": ["e1", "e2", "e3"]})
-    assert twins == (_projections.DISCOGS_MEMBERSHIPS_CYPHER, {"members": ["10", "2"]})
+    # One statement locks the candidates, and only then reads them again and Discogs' edges beside them.
+    assert lock_edges == _projections.LOCK_AND_READ_MEMBERSHIPS_CYPHER and edges == {"members": ["10", "2"], "ids": ["e1", "e2", "e3"]}
+    assert lock_edges.index("SET r._membership_lock = true REMOVE r._membership_lock") < lock_edges.index("r.source")
     # The edge beside a Discogs one needs no split, only its mark: it is no candidate any more.
     assert f"{unmarked} SET r.mb_created = true" in mark and marked == {"ids": ["e3"]}
     # Discogs keeps a shared edge and MusicBrainz gets its own.

@@ -222,7 +222,9 @@ committed, while a Discogs write holds artists and wants the edge, so the two co
 new order means **fewer deadlocks, not none**: a Discogs write locks its own records' artists first
 and then the ones they list, in no fixed order, so when it holds the later of two artists and wants
 the earlier, they can still deadlock. Neo4j then fails one of them, and the retry of its managed
-transaction, which both services use, runs it again.
+transaction, which both services use, runs it again. How often that happens also
+depends on how long a chunk holds its locks, so the split runs three statements under them, or four
+when an edge only needs its mark.
 
 The split cannot tell what the old edge was. Discogs may assert it (a Discogs membership the old
 MERGE took over, or one an older Discogs enricher took over after MusicBrainz created it), or it may be a membership

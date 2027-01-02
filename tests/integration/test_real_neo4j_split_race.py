@@ -374,7 +374,8 @@ async def test_no_statement_reads_the_graph_once_per_candidate(
         print(f"{statistics} statement {position}: {hits} db hits for {candidates} candidates, {names}")
     one_pass = 10 * (CROWD + 2 * CANDIDATES)
     for position, (hits, names) in enumerate(profiled.profiles):
-        assert not [name for name in names if "AllRelationshipsScan" in name], names
+        # Not one of these in any plan: every relationship, every node, or every entry of an index.
+        assert not [name for name in names if name.endswith(("AllRelationshipsScan", "AllNodesScan", "IndexScan"))], (position, names)
         passes = statistics == "stale" or (scans_first and position == 0)
         assert hits < 200 * candidates + (one_pass if passes else 0), (position, hits, names)
 
