@@ -390,7 +390,8 @@ def _edge_merge(edge_type: str) -> str:
     """The MERGE of this service's own `edge_type` edge `r` from `a` to `b`.
 
     `source` is part of the pattern, as it is for `ISSUED_ON`: the Discogs enricher writes MEMBER_OF
-    with no `source`, and a membership both catalogs assert is then two edges, one per catalog. A
+    with no `source` and claims only such an edge, so a membership both catalogs assert is two
+    edges, one per catalog, whichever wrote first. A
     MERGE that set `source` after matching would take the Discogs edge over and relabel it.
     """
     return f"MERGE (a)-[r:{edge_type} {{source: '{RELATIONSHIP_SOURCE}'}}]->(b)"
@@ -400,9 +401,9 @@ def _edge_assertion(version: str, owner: str) -> str:
     """What every artist relationship write sets on the merged edge `r`.
 
     `mb_created` marks an edge this service created. Since `source` is in the MERGE pattern that is
-    every edge it writes now, but the Discogs enricher's own MEMBER_OF MERGE (which does not match on
-    provenance) can still match a MusicBrainz edge and remove the mark, and an edge merged onto
-    before the pattern carried `source` never had it; see `SHARED_EDGE_TYPES`. `mb_owners` (see
+    every edge it writes now. A graph can still hold edges without the mark: one merged onto before
+    the pattern carried `source` never had it, and a Discogs enricher up to v0.11.3 removed it from
+    a MusicBrainz edge its own MERGE matched; see `SHARED_EDGE_TYPES`. `mb_owners` (see
     `_owners`) is computed from the stamp before it is raised, and lets an ambiguous artist retract
     exactly its own assertions (see `refuse_ambiguous`).
     """
@@ -1468,13 +1469,15 @@ WITHDRAWAL_TARGETS: dict[str, tuple[str, list[tuple[str, str]], tuple[str, ...]]
 }
 _STAMP_PROPERTIES = ("mb_hash", "mb_updated_at", "mb_dump_version", "mb_ambiguous_mbids")
 
-# The edge types another catalog also writes. Discogs merges its band memberships as MEMBER_OF
-# edges with no `source`, and its MERGE does not match on provenance. This service writes its own
-# edge beside a Discogs one (`_edge_merge`), but when MusicBrainz asserted a membership first,
-# Discogs' MERGE matches the MusicBrainz edge, takes it over, and removes `mb_created`. Such an
-# edge, the only one of its type between the two artists, holds both catalogs' assertion:
-# withdrawing it removes the MusicBrainz claim (`source`, the stamp and the owners) and keeps the
-# edge. Beside a Discogs edge of its own, a MusicBrainz edge is always deleted (`_unclaim_only`).
+# The edge types another catalog also writes. Discogs writes its band memberships as MEMBER_OF
+# edges with no `source`, and each catalog writes only its own edge (`_edge_merge`), in either
+# order. A graph can still hold one edge for both, from before that: a Discogs enricher up to
+# v0.11.3 merged without matching on provenance, so when MusicBrainz asserted a membership first it
+# took the MusicBrainz edge over and removed `mb_created`. Such an edge, the only one of its type
+# between the two artists, holds both catalogs' assertion until the startup split or the next
+# Discogs write separates it: withdrawing it removes the MusicBrainz claim (`source`, the stamp and
+# the owners) and keeps the edge. Beside a Discogs edge of its own, a MusicBrainz edge is always
+# deleted (`_unclaim_only`).
 SHARED_EDGE_TYPES = frozenset({"MEMBER_OF"})
 
 WITHDRAWAL_CHUNK = 1000
@@ -1721,34 +1724,57 @@ async def prune_applied(tx: Any, data_type: str, version: str, *, limit: int = P
 # write gives the pair now. The old edge loses its MusicBrainz properties and stays as Discogs'.
 #
 # The split cannot tell whether Discogs asserts that old edge. The same shape is left by a Discogs
-# membership the old MERGE took over, by one Discogs took over after MusicBrainz created it, and by
+# membership the old MERGE took over, by one an older Discogs enricher took over after MusicBrainz created it, and by
 # a membership only MusicBrainz ever asserted, written before `mb_created` existed. So the edge it
 # gives back carries `mb_created: true` (unattributed): the mark the Discogs enricher's own
 # statements resolve, pinned in contracts/discogs-memberships (DISCOGS_MEMBERSHIPS in the tests).
-# Its MERGE of a membership a record lists removes the mark, and its prune of one a record no
+# Its write of a membership a record lists removes the mark, and its prune of one a record no
 # longer lists deletes the edge, as it deletes every edge without `source: 'musicbrainz'`. Until
 # Discogs writes one of the two artists again, a source-less edge with `mb_created` reads as
 # "unattributed", not as Discogs'. Nothing here reads that mark: beside it, the MusicBrainz edge is
 # still deleted when MusicBrainz withdraws it (`_unclaim_only` counts any source-less edge as
 # Discogs'), and the marked edge itself is never touched.
+#
+# Lock order: the artists of the whole chunk, sorted, then the edges. Creating an edge locks its
+# two artists, so a split that locked the edges first wanted the artists while it held an edge, and
+# a Discogs write, which holds artists and then wants the shared edge, deadlocked with it.
+#
+# The sort key is the `id` property of the Artist nodes, each once, compared as a STRING by code
+# point, ascending ('10' before '2', not by number). It is sorted here, in Python (`sorted`), and the
+# statement locks in the order of the list it is given. That is the key of this service's
+# relationship writes too (`ambiguous_endpoints`), and it does not depend on which way a membership
+# points, so two memberships of the same two artists in opposite directions, or two replicas'
+# splits, ask in the same order.
+#
+# This means fewer deadlocks with Discogs, not none. Discogs (as pinned) has no order of its own
+# among artists: its transaction holds its records' nodes first and then locks the artists they
+# list, as listed. When it holds the later of two artists and wants the earlier, the two can still
+# deadlock. Neo4j then fails one side with a TransientError, so the retry stays: run this only
+# through `session.execute_write`, which runs the transaction again.
 _SHARED_MEMBERSHIP = f"r.source = '{RELATIONSHIP_SOURCE}' AND {_unclaim_only('s', 'r', 't')}"
 
 
 async def split_shared_memberships(tx: Any, *, limit: int | None = None) -> tuple[int, int]:
     """Split one chunk of memberships both catalogs hold in one edge; return (candidates, split).
 
-    Candidates are write-locked and re-read before anything changes, as in the withdrawal sweep, so
-    a Discogs write or another replica's split committed meanwhile is seen. Idempotent: a split
-    edge no longer matches. A chunk is `WITHDRAWAL_CHUNK` edges unless `limit` says otherwise.
+    Candidates are read without a lock, then their artists and then the edges are write-locked (see
+    the lock order above), and the edges are re-read before anything changes, so a Discogs write or
+    another replica's split committed meanwhile is seen. Idempotent: a split edge no longer
+    matches. A chunk is `WITHDRAWAL_CHUNK` edges unless `limit` says otherwise.
     """
     result = await tx.run(
-        f"MATCH (s:Artist)-[r:MEMBER_OF]->(t:Artist) WHERE {_SHARED_MEMBERSHIP} WITH r LIMIT $limit "
-        "SET r._split_lock = true REMOVE r._split_lock RETURN elementId(r) AS id",
+        f"MATCH (s:Artist)-[r:MEMBER_OF]->(t:Artist) WHERE {_SHARED_MEMBERSHIP} WITH s, r, t LIMIT $limit "
+        "RETURN elementId(r) AS id, s.id AS member, t.id AS band",
         limit=WITHDRAWAL_CHUNK if limit is None else limit,
     )
-    candidates = [row["id"] async for row in result]
-    if not candidates:
+    rows = [(row["id"], row["member"], row["band"]) async for row in result]
+    if not rows:
         return 0, 0
+    candidates = [edge for edge, _, _ in rows]
+    artists = sorted({artist for _, *ends in rows for artist in ends})
+    await (await tx.run(LOCK_ARTIST_ENDPOINTS_CYPHER, ids=artists)).consume()
+    lock_edges = "UNWIND $ids AS id MATCH ()-[r:MEMBER_OF]->() WHERE elementId(r) = id SET r._split_lock = true REMOVE r._split_lock"
+    await (await tx.run(lock_edges, ids=candidates)).consume()
     result = await tx.run(
         f"UNWIND $ids AS id MATCH (s:Artist)-[r:MEMBER_OF]->(t:Artist) WHERE elementId(r) = id AND {_SHARED_MEMBERSHIP} "
         f"CREATE (s)-[m:MEMBER_OF {{source: '{RELATIONSHIP_SOURCE}', mb_created: true}}]->(t) "

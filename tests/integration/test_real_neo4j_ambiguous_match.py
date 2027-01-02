@@ -22,7 +22,6 @@ from meteorjson import dumps
 from neo4j import AsyncDriver, AsyncGraphDatabase
 
 import brainzgraphinator.brainzgraphinator as service
-from tests.discogs_memberships import discogs_artist, discogs_write_artists
 from tests.integration import sent_records
 
 
@@ -318,10 +317,11 @@ async def test_a_dump_that_retracts_an_edge_for_ambiguity_still_sweeps_and_the_n
 
 @pytest.mark.asyncio
 async def test_a_shared_membership_on_an_ambiguous_node_keeps_only_the_discogs_assertion(neo4j_driver: AsyncDriver, batched: bool) -> None:
-    # Discogs and MusicBrainz hold the membership 9 -> 7 in one edge (Discogs took it over).
+    # Discogs and MusicBrainz hold the membership 9 -> 7 in one edge: an older Discogs enricher's
+    # MERGE took the MusicBrainz edge over. The pinned statements no longer do, so it is set here.
     member = {**TEACHER, "relations": [{"type": "member of band", "target_type": "artist", "target_discogs_artist_id": "7", "direction": "forward"}]}
     await deliver(neo4j_driver, batched, "artists", *at(OLD, X, member))
-    await discogs_write_artists(neo4j_driver, discogs_artist("7", members=("9",)))  # its MERGE matches the MusicBrainz edge
+    await run(neo4j_driver, "MATCH (:Artist {id: '9'})-[r:MEMBER_OF]->(:Artist {id: '7'}) SET r.listed_by_group = true REMOVE r.mb_created")
     assert (await graph_state(neo4j_driver))["edges"] == {
         ("9", "MEMBER_OF", "7"): {"source": "musicbrainz", "listed_by_group": True, "mb_dump_version": OLD, "mb_owners": ["9"]}
     }

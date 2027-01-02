@@ -682,16 +682,23 @@ async def test_every_relationship_merge_matches_only_musicbrainz_edges(edge_type
 
 
 async def test_a_shared_membership_is_split_into_one_edge_per_catalog() -> None:
-    tx = ScriptedTx([("UNWIND $ids", [{"n": 2}]), ("MATCH (s:Artist)-[r:MEMBER_OF]->(t:Artist) WHERE", [{"id": "e1"}, {"id": "e2"}])])
+    # Artists 2 and 10 hold two memberships, one in each direction.
+    found = [{"id": "e1", "member": "2", "band": "10"}, {"id": "e2", "member": "10", "band": "2"}]
+    tx = ScriptedTx([("UNWIND $ids", [{"n": 2}]), ("MATCH (s:Artist)-[r:MEMBER_OF]->(t:Artist) WHERE", found)])
 
     assert await _projections.split_shared_memberships(tx, limit=5) == (2, 2)
 
-    lock, split = (query for query, _ in tx.calls)
+    (read, limit), (lock_artists, artists), (lock_edges, edges), (split, split_edges) = tx.calls
     shared = "r.source = 'musicbrainz' AND (r.mb_created IS NULL AND NOT EXISTS {"
-    assert shared in lock and "LIMIT $limit SET r._split_lock = true REMOVE r._split_lock" in lock
-    assert tx.calls[0][1] == {"limit": 5}
-    # Re-read under the lock, then Discogs keeps the edge and MusicBrainz gets its own.
-    assert shared in split and tx.calls[1][1] == {"ids": ["e1", "e2"]}
+    # The candidates are read without a lock: an edge lock here would come before the artists'.
+    assert shared in read and "LIMIT $limit RETURN" in read and limit == {"limit": 5}
+    assert not any(write in read for write in ("SET ", "REMOVE ", "CREATE ", "DELETE "))
+    # Then the artists, each once and in the order of every relationship write here, whichever way
+    # the memberships point; then the edges.
+    assert lock_artists == _projections.LOCK_ARTIST_ENDPOINTS_CYPHER and artists == {"ids": ["10", "2"]}
+    assert "elementId(r) = id SET r._split_lock = true REMOVE r._split_lock" in lock_edges and edges == {"ids": ["e1", "e2"]}
+    # Re-read under the locks, then Discogs keeps the edge and MusicBrainz gets its own.
+    assert shared in split and split_edges == {"ids": ["e1", "e2"]}
     assert "CREATE (s)-[m:MEMBER_OF {source: 'musicbrainz', mb_created: true}]->(t) " in split
     assert "SET m.mb_dump_version = r.mb_dump_version, m.mb_owners = r.mb_owners REMOVE r.source, r.mb_dump_version, r.mb_owners" in split
 

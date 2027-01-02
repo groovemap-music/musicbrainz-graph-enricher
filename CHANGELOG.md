@@ -8,6 +8,8 @@ Conventional Commits.
 ### Release notes
 
 - **The secret scan loads its rules again.** The tracked `.gitleaks.toml` held one newline, and gitleaks uses that file instead of its built-in rules, so `just secret-scan` loaded none and could report nothing. It now extends the default rules, with no allowlist. A scan of the full history and the working tree with those rules found nothing. The service itself does not change.
+- **Each catalog owns its own `MEMBER_OF` edge, in either load order.** The Discogs enricher's statements are re-pinned from `discogs-graph-enricher` `ffc6a533d7bb032bb4a78f33c7a8a7ad179a57e3`. A Discogs write now creates or claims only the edge without `source` and separates an edge both catalogs still share; up to v0.11.3 it took a MusicBrainz edge over when MusicBrainz had loaded first. This service's edges and its withdrawal rules do not change, and a graph with shared edges from an older load is still read correctly.
+- **The startup split locks artists before edges.** It deadlocks less often with a Discogs write running at the same time. It can still happen, because Discogs locks artists in no fixed order; Neo4j then fails one side and its transaction is retried, as before. The result in the graph is the same either way.
 
 ## v0.8.1 (2027-01-01)
 
