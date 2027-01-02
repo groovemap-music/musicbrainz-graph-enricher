@@ -3,6 +3,12 @@
 All notable changes to this repository will be recorded here by Commitizen from
 Conventional Commits.
 
+## Unreleased
+
+### Release notes
+
+- **The secret scan loads its rules again.** The tracked `.gitleaks.toml` held one newline, and gitleaks uses that file instead of its built-in rules, so `just secret-scan` loaded none and could report nothing. It now extends the default rules, with no allowlist. A scan of the full history and the working tree with those rules found nothing. The service itself does not change.
+
 ## v0.8.1 (2027-01-01)
 
 ### Release notes
