@@ -157,34 +157,40 @@ dump is skipped too, and counted as `relationships_skipped_ambiguous`.
 
 ### Memberships Discogs also asserts
 
-The Discogs enricher writes `MEMBER_OF` too, with no `source` and only its own flags, `listed_by_group` and `listed_by_member`. Because the
-MERGE pattern carries `source`, a Discogs membership is never matched, updated, or deleted here:
-a membership both catalogs assert is two edges between the same artists, one per catalog, and
-traversals that ignore provenance (shortest paths, Explore) see the same `MEMBER_OF` type either
-way.
+The Discogs enricher writes `MEMBER_OF` too, with no `source` and its own flags,
+`listed_by_group` and `listed_by_member`. Each catalog owns its own edge: this service's MERGE
+carries `source: 'musicbrainz'` in the pattern, and a Discogs write creates or claims only the edge
+without `source`. So a membership both catalogs assert is two edges between the same artists,
+whichever loaded first, and neither catalog deletes the other's. Traversals that ignore provenance
+(shortest paths, Explore) see the same `MEMBER_OF` type either way; count members with `DISTINCT`.
 
-The Discogs MERGE does not match on provenance, so the two enrichers keep one set of rules
-between them:
+A graph can still hold **one** edge for both catalogs, from before both sides followed that rule:
+this service before its MERGE carried `source`, or a `discogs-graph-enricher` up to v0.11.3, whose
+MERGE matched a MusicBrainz edge too, took it over and removed `mb_created`. The
+[startup split](#startup-split) and the next Discogs write of the membership each separate it.
 
 | Graph state | Means | When MusicBrainz withdraws it |
 | --- | --- | --- |
 | A `source: 'musicbrainz'` edge with `mb_created`, no Discogs edge beside it | Only MusicBrainz asserts it | Deleted |
 | A `source: 'musicbrainz'` edge beside a Discogs edge (no `source`) | Each catalog asserts it on its own edge | The MusicBrainz edge is deleted, whether or not it still has `mb_created` |
-| One `source: 'musicbrainz'` edge without `mb_created` | Discogs reached it through its own MERGE when MusicBrainz created it first, so it holds both assertions | Loses `source`, `mb_dump_version` and `mb_owners` and stays, as Discogs' |
+| One `source: 'musicbrainz'` edge without `mb_created` | Shared, from an older graph: it may hold both assertions | Loses `source`, `mb_dump_version` and `mb_owners` and stays, as Discogs' |
 | An edge with no `source` and `mb_created: true` | Unattributed: left by the [startup split](#startup-split), which cannot tell whether Discogs asserts it | Untouched. It still counts as a Discogs edge beside a MusicBrainz one, so that edge is deleted |
 
 These rules rest on the Discogs enricher's own statements, which this repository pins byte for byte
 from a `discogs-graph-enricher` commit in
 [`contracts/discogs-memberships/v1`](../contracts/discogs-memberships/v1/contract.json). Each
-Discogs artist write first prunes, then merges, in one transaction:
+Discogs artist write first prunes, then writes, in one transaction:
 
-- Its MERGE of a membership a record lists matches every `MEMBER_OF` between the two artists,
-  whatever its `source`, sets the flag of the record's own end (`listed_by_group` for the group's
-  record, `listed_by_member` for the member's), and removes `mb_created` from each.
+- Its write of a membership a record lists locks both artists, then creates the edge without
+  `source` or claims the one there, sets the flag of the record's own end (`listed_by_group` for
+  the group's record, `listed_by_member` for the member's), and removes `mb_created` from it. A
+  shared edge beside it (`source: 'musicbrainz'` with a Discogs flag or without `mb_created`) hands
+  its flags to the Discogs edge and is left to MusicBrainz, marked `mb_created`. An edge that is
+  MusicBrainz's alone is not touched.
 - Its prune of a membership a record no longer lists clears only that record's own flag. While the
   other end's flag is still set, the edge stays. When none is left, it marks a
-  `source: 'musicbrainz'` edge `mb_created`, handing it back to this service, and deletes every
-  other edge, the unattributed ones included. It never deletes an edge that carries
+  `source: 'musicbrainz'` edge `mb_created`, handing a shared one back to this service, and deletes
+  every other edge, the unattributed ones included. It never deletes an edge that carries
   `source: 'musicbrainz'`.
 
 `just contract-check` fails when the pinned statements stop doing either, and the integration
@@ -199,14 +205,33 @@ Discogs edge and relabelled it. At startup, before any consumer starts, the serv
 edge in the third row's state: a new `source: 'musicbrainz'`, `mb_created` edge beside it takes
 over its stamp and owners, and the old edge loses its MusicBrainz properties. It runs in chunks of
 1000, locks and re-reads each candidate as the withdrawal sweep does, and logs
-`relationships_split`; once every edge is split it finds nothing. A failure stops startup.
+`relationships_split`; once every edge is split it finds nothing. A failure stops startup. An edge
+without `mb_created` that has a Discogs edge beside it, the table's second row, needs no split: it
+only gets its `mb_created` back.
+
+A start with nothing left to split runs one statement: one pass over the `MEMBER_OF` edges, a few
+database hits each. Whether Discogs has an edge beside a MusicBrainz one is read once per chunk,
+from the members' own edges, here, in the withdrawal sweep and when an artist becomes ambiguous.
+It is never a subquery such as `NOT EXISTS { ... }`: Neo4j runs a subquery's plan once per row, and
+depending on its statistics it planned this one as a scan of every relationship in the graph.
+
+Each chunk locks the artists of its candidates first and the edges after them. The artists are
+sorted by their `id` property, compared as strings (`'10'` before `'2'`), the order this service's
+relationship writes use. Before, the split locked the edges first and needed the artists when it
+committed, while a Discogs write holds artists and wants the edge, so the two could deadlock. The
+new order means **fewer deadlocks, not none**: a Discogs write locks its own records' artists first
+and then the ones they list, in no fixed order, so when it holds the later of two artists and wants
+the earlier, they can still deadlock. Neo4j then fails one of them, and the retry of its managed
+transaction, which both services use, runs it again. How often that happens also
+depends on how long a chunk holds its locks, so the split runs three statements under them, or four
+when an edge only needs its mark.
 
 The split cannot tell what the old edge was. Discogs may assert it (a Discogs membership the old
-MERGE took over, or one Discogs took over after MusicBrainz created it), or it may be a membership
+MERGE took over, or one an older Discogs enricher took over after MusicBrainz created it), or it may be a membership
 only MusicBrainz ever asserted, written before `mb_created` existed. So the old edge keeps no
 `source` but gets `mb_created: true`: it is **unattributed**, and readers that count Discogs
 memberships should leave out an edge with no `source` that carries `mb_created`. The mark is
-cleared by the Discogs enricher's next write of either artist: its MERGE removes the mark when the
+cleared by the Discogs enricher's next write of either artist: its write removes the mark when the
 record lists the membership, and its prune deletes the edge when it does not. When MusicBrainz
 withdraws its own edge in the meantime, the unattributed edge stays, still marked.
 
@@ -500,9 +525,8 @@ stamps, the first dump therefore withdraws nothing unstamped and the second can.
 dead-lettered in the first stamped dump keeps its old, unstamped data through the second: the
 second dump either applies it (and stamps it) or dead-letters it again (and its sweep is refused).
 
-**Known limit.** The Discogs enricher merges `MEMBER_OF` without matching on provenance, so when
-MusicBrainz created a membership first, Discogs reuses that edge instead of writing its own, and
-the edge reads `source: 'musicbrainz'` while both catalogs assert it. The table under
+**Known limit.** An edge both catalogs still share, from before each wrote its own, reads
+`source: 'musicbrainz'` while Discogs may assert it too. The table under
 [memberships Discogs also asserts](#memberships-discogs-also-asserts) keeps such an edge when
 MusicBrainz withdraws it.
 

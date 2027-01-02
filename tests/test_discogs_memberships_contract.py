@@ -20,62 +20,61 @@ assert spec is not None and spec.loader is not None
 pin = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(pin)
 
-BATCH_PROJECTION = '''
+BATCH_PROJECTION = """
 async def write_artists(tx, artists):
     for cypher, records in artist_prunes(artists):
         await tx.run(cypher, records=records)
-    await tx.run(
-        """
-        UNWIND $members AS rel
-        MERGE (m)-[r:MEMBER_OF]->(a)
-        REMOVE r.mb_created
-        """,
-        members=[],
-    )
-    await tx.run(
-        """
-        UNWIND $groups AS rel
-        MERGE (a)-[r:MEMBER_OF]->(g)
-        REMOVE r.mb_created
-        """,
-        groups=[],
-    )
-'''
+    if members := []:
+        await tx.run(WRITE_MEMBERS_CYPHER, members=members)
+    if groups := []:
+        await tx.run(WRITE_GROUPS_CYPHER, groups=groups)
+"""
 RELATIONSHIP_PROJECTION = """
+from graphinator.reference_id import reference_ids
+
 def _prune(pattern):
     return f"MATCH (n){pattern}(t) DELETE rel"
 
 PRUNE_MEMBERS_CYPHER = _prune("<-[rel:MEMBER_OF]-")
 PRUNE_GROUPS_CYPHER = _prune("-[rel:MEMBER_OF]->")
+WRITE_MEMBERS_CYPHER = "UNWIND $members AS rel"
+WRITE_GROUPS_CYPHER = "UNWIND $groups AS rel"
 """
+PRUNES = "    for cypher, records in artist_prunes(artists):\n        await tx.run(cypher, records=records)\n"
+GROUPS = "    if groups := []:\n        await tx.run(WRITE_GROUPS_CYPHER, groups=groups)\n"
 
 
-def test_the_merges_are_read_from_write_artists_without_running_it() -> None:
-    found = pin.merge_statements(BATCH_PROJECTION)
-
-    assert sorted(found) == ["groups", "members"]
-    assert found["members"]["cypher"].startswith("\n        UNWIND $members AS rel\n        MERGE (m)-[r:MEMBER_OF]->(a)")
-    assert found["groups"]["line"] > found["members"]["line"]
+def test_a_writer_that_prunes_then_writes_is_accepted() -> None:
+    pin.check_writer(BATCH_PROJECTION)
 
 
-def test_a_writer_that_merges_before_it_prunes_is_refused() -> None:
-    reordered = BATCH_PROJECTION.replace("    for cypher, records in artist_prunes(artists):\n        await tx.run(cypher, records=records)\n", "")
-    reordered += "    for cypher, records in artist_prunes(artists):\n        await tx.run(cypher, records=records)\n"
-
-    with pytest.raises(SystemExit, match="no longer prunes before it merges"):
-        pin.merge_statements(reordered)
+def test_a_writer_that_writes_before_it_prunes_is_refused() -> None:
+    with pytest.raises(SystemExit, match="no longer prunes, then writes members, then groups"):
+        pin.check_writer(BATCH_PROJECTION.replace(PRUNES, "") + PRUNES)
 
 
-def test_a_missing_merge_is_refused() -> None:
-    with pytest.raises(SystemExit, match="expected the members and groups MERGE"):
-        pin.merge_statements(BATCH_PROJECTION.split('    await tx.run(\n        """\n        UNWIND $groups')[0])
+def test_a_writer_without_a_pinned_statement_is_refused() -> None:
+    with pytest.raises(SystemExit, match="use WRITE_GROUPS_CYPHER once, found 0"):
+        pin.check_writer(BATCH_PROJECTION.replace(GROUPS, ""))
 
 
-def test_the_prunes_are_built_as_the_module_builds_them() -> None:
-    assert pin.prune_statements(RELATIONSHIP_PROJECTION) == {
-        "members": "MATCH (n)<-[rel:MEMBER_OF]-(t) DELETE rel",
-        "groups": "MATCH (n)-[rel:MEMBER_OF]->(t) DELETE rel",
+def test_a_writer_with_a_membership_statement_of_its_own_is_refused() -> None:
+    with pytest.raises(SystemExit, match="a statement of its own"):
+        pin.check_writer(BATCH_PROJECTION + '    await tx.run("MERGE (m)-[:MEMBER_OF]->(g)")\n')
+
+
+def test_the_statements_are_built_as_the_module_builds_them() -> None:
+    assert pin.membership_statements(RELATIONSHIP_PROJECTION) == {
+        "prune_members": "MATCH (n)<-[rel:MEMBER_OF]-(t) DELETE rel",
+        "prune_groups": "MATCH (n)-[rel:MEMBER_OF]->(t) DELETE rel",
+        "merge_members": "UNWIND $members AS rel",
+        "merge_groups": "UNWIND $groups AS rel",
     }
+
+
+def test_a_module_without_a_pinned_statement_is_refused() -> None:
+    with pytest.raises(SystemExit, match="no WRITE_GROUPS_CYPHER"):
+        pin.membership_statements(RELATIONSHIP_PROJECTION.replace("WRITE_GROUPS_CYPHER", "RENAMED"))
 
 
 def test_a_pin_is_written_from_the_commit_not_the_working_tree(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

@@ -1,7 +1,7 @@
 {
   "contract": "groovemap.discogs-graph-enricher.memberships",
   "version": 1,
-  "description": "The statements the Discogs enricher writes and prunes MEMBER_OF with, byte for byte from source.json's producer_commit. Each artist batch runs both prunes, then both merges, in one transaction. This service's withdrawal relies on them: a Discogs MERGE matches any MEMBER_OF between the two artists and removes mb_created, and a prune marks an edge with source 'musicbrainz' mb_created and deletes every other edge once neither end's flag is left: each end of a membership writes its own flag (listed_by_group, listed_by_member) and a prune clears only its own end's.",
+  "description": "The statements the Discogs enricher writes and prunes MEMBER_OF with, byte for byte from source.json's producer_commit. Each artist batch runs both prunes, then both writes (merge_members, merge_groups), in one transaction. This service's withdrawal and startup split rely on them: a Discogs write creates or claims only the MEMBER_OF without source and removes mb_created from it. It locks both artists, then an edge both catalogs still share (source 'musicbrainz' with a Discogs flag or without mb_created), moves that edge's flags to the Discogs edge and leaves it to MusicBrainz, marked mb_created. A prune marks an edge with source 'musicbrainz' mb_created and deletes every other edge once neither end's flag is left: each end of a membership writes its own flag (listed_by_group, listed_by_member) and a prune clears only its own end's.",
   "order": [
     "prune_members",
     "prune_groups",
@@ -28,22 +28,22 @@
       "cypher": "\n    UNWIND $records AS record\n    MATCH (n:Artist {id: record.key})-[rel:MEMBER_OF]->(t:Artist)\n    WHERE NOT t.id IN record.keep\n    SET rel._prune_lock = true\n    REMOVE rel._prune_lock, rel.listed_by_member\n    WITH rel\n    WHERE coalesce(rel.listed_by_group, false) = false\n    FOREACH (_ IN CASE WHEN rel.source = 'musicbrainz' THEN [1] ELSE [] END | SET rel.mb_created = true)\n    WITH rel\n    WHERE coalesce(rel.source, '') <> 'musicbrainz'\n    DELETE rel\n    "
     },
     "merge_members": {
-      "source": "graphinator/batch_projection.py write_artists, line 218",
+      "source": "graphinator/relationship_projection.py WRITE_MEMBERS_CYPHER",
       "parameter": "members",
       "row": {
         "artist_id": "the record's artist id (the group)",
         "member_id": "a listed member's id"
       },
-      "cypher": "\n            UNWIND $members AS rel\n            MATCH (a:Artist {id: rel.artist_id})\n            MERGE (m:Artist {id: rel.member_id})\n            MERGE (m)-[r:MEMBER_OF]->(a)\n            SET r.listed_by_group = true\n            REMOVE r.mb_created\n            "
+      "cypher": "\n    UNWIND $members AS rel\n    MATCH (g:Artist {id: rel.artist_id})\n    MERGE (m:Artist {id: rel.member_id})\n    WITH DISTINCT m, g\n    SET m._membership_lock = true, g._membership_lock = true\n    REMOVE m._membership_lock, g._membership_lock\n    WITH m, g\n    OPTIONAL MATCH (m)-[held:MEMBER_OF]->(g)\n    WHERE held.source = 'musicbrainz' AND (held.mb_created IS NULL OR held.listed_by_group IS NOT NULL OR held.listed_by_member IS NOT NULL)\n    SET held._membership_lock = true\n    REMOVE held._membership_lock\n    WITH DISTINCT m, g\n    OPTIONAL MATCH (m)-[edge:MEMBER_OF]->(g)\n    WITH m, g, collect(edge) AS edges\n    WITH m, g,\n         none(e IN edges WHERE e.source IS NULL) AS missing,\n         [e IN edges WHERE e.source = 'musicbrainz' AND (e.mb_created IS NULL OR e.listed_by_group IS NOT NULL OR e.listed_by_member IS NOT NULL)] AS shared\n    WITH m, g, missing, shared, any(e IN shared WHERE e.listed_by_member = true) AS other_end_lists\n    FOREACH (_ IN CASE WHEN missing THEN [1] ELSE [] END | CREATE (m)-[:MEMBER_OF]->(g))\n    WITH m, g, shared, other_end_lists\n    MATCH (m)-[r:MEMBER_OF]->(g)\n    WHERE r.source IS NULL\n    SET r.listed_by_group = true\n    REMOVE r.mb_created\n    FOREACH (_ IN CASE WHEN other_end_lists THEN [1] ELSE [] END | SET r.listed_by_member = true)\n    FOREACH (e IN shared | SET e.mb_created = true REMOVE e.listed_by_group, e.listed_by_member)\n    "
     },
     "merge_groups": {
-      "source": "graphinator/batch_projection.py write_artists, line 243",
+      "source": "graphinator/relationship_projection.py WRITE_GROUPS_CYPHER",
       "parameter": "groups",
       "row": {
         "artist_id": "the record's artist id (the member)",
         "group_id": "a listed group's id"
       },
-      "cypher": "\n            UNWIND $groups AS rel\n            MATCH (a:Artist {id: rel.artist_id})\n            MERGE (g:Artist {id: rel.group_id})\n            MERGE (a)-[r:MEMBER_OF]->(g)\n            SET r.listed_by_member = true\n            REMOVE r.mb_created\n            "
+      "cypher": "\n    UNWIND $groups AS rel\n    MATCH (m:Artist {id: rel.artist_id})\n    MERGE (g:Artist {id: rel.group_id})\n    WITH DISTINCT m, g\n    SET m._membership_lock = true, g._membership_lock = true\n    REMOVE m._membership_lock, g._membership_lock\n    WITH m, g\n    OPTIONAL MATCH (m)-[held:MEMBER_OF]->(g)\n    WHERE held.source = 'musicbrainz' AND (held.mb_created IS NULL OR held.listed_by_group IS NOT NULL OR held.listed_by_member IS NOT NULL)\n    SET held._membership_lock = true\n    REMOVE held._membership_lock\n    WITH DISTINCT m, g\n    OPTIONAL MATCH (m)-[edge:MEMBER_OF]->(g)\n    WITH m, g, collect(edge) AS edges\n    WITH m, g,\n         none(e IN edges WHERE e.source IS NULL) AS missing,\n         [e IN edges WHERE e.source = 'musicbrainz' AND (e.mb_created IS NULL OR e.listed_by_group IS NOT NULL OR e.listed_by_member IS NOT NULL)] AS shared\n    WITH m, g, missing, shared, any(e IN shared WHERE e.listed_by_group = true) AS other_end_lists\n    FOREACH (_ IN CASE WHEN missing THEN [1] ELSE [] END | CREATE (m)-[:MEMBER_OF]->(g))\n    WITH m, g, shared, other_end_lists\n    MATCH (m)-[r:MEMBER_OF]->(g)\n    WHERE r.source IS NULL\n    SET r.listed_by_member = true\n    REMOVE r.mb_created\n    FOREACH (_ IN CASE WHEN other_end_lists THEN [1] ELSE [] END | SET r.listed_by_group = true)\n    FOREACH (e IN shared | SET e.mb_created = true REMOVE e.listed_by_group, e.listed_by_member)\n    "
     }
   }
 }

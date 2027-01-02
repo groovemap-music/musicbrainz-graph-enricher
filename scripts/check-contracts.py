@@ -128,17 +128,23 @@ def cypher_of(name: str) -> str:
     return " ".join(discogs["statements"][name]["cypher"].split())
 
 
-for name, pattern, flag in (
-    ("merge_members", "MERGE (m)-[r:MEMBER_OF]->(a)", "listed_by_group"),
-    ("merge_groups", "MERGE (a)-[r:MEMBER_OF]->(g)", "listed_by_member"),
-):
-    merge = cypher_of(name)
-    # No provenance in the pattern: it matches a MusicBrainz edge too, and confirms it by removing the mark.
-    # Each end writes only its own flag, so a record can never claim the other end's listing.
-    assert f"{pattern} SET r.{flag} = true REMOVE r.mb_created" in merge, (
-        f"{name}: the Discogs MERGE no longer removes mb_created from what it matches"
+SEPARATED = "FOREACH (e IN shared | SET e.mb_created = true REMOVE e.listed_by_group, e.listed_by_member)"
+for name, own, other in (("merge_members", "listed_by_group", "listed_by_member"), ("merge_groups", "listed_by_member", "listed_by_group")):
+    write = cypher_of(name)
+    # Discogs writes only the edge without source: it creates that one or claims it, which removes the
+    # split's mark. Each end writes only its own flag, so a record can never claim the other end's listing.
+    assert "CREATE (m)-[:MEMBER_OF]->(g)" in write and f"WHERE r.source IS NULL SET r.{own} = true REMOVE r.mb_created" in write, (
+        f"{name}: the Discogs write no longer creates or claims exactly the edge without source"
     )
-    assert "source" not in merge, f"{name}: the Discogs MERGE now reads or writes source; revisit SHARED_EDGE_TYPES"
+    assert not re.search(r"MERGE \([^)]*\)-|DELETE|(?:SET|REMOVE|,) \w+\.source\b", write), (
+        f"{name}: the Discogs write now merges or deletes an edge, or writes source; revisit SHARED_EDGE_TYPES"
+    )
+    # An edge both catalogs still share keeps its source, and so stays MusicBrainz's, in the shape this
+    # service gives its own; the other end's listing moves to the Discogs edge.
+    assert write.endswith(f"SET r.{other} = true) {SEPARATED}"), f"{name}: the Discogs write no longer leaves a shared edge to MusicBrainz"
+    # split_shared_memberships locks in this order too.
+    artists, edge = write.find("SET m._membership_lock = true, g._membership_lock = true"), write.find("SET held._membership_lock = true")
+    assert 0 <= artists < edge, f"{name}: the Discogs write no longer locks both artists before the shared edge"
 for name, own, other in (("prune_members", "listed_by_group", "listed_by_member"), ("prune_groups", "listed_by_member", "listed_by_group")):
     prune = cypher_of(name)
     # A prune clears only its own end's flag and goes on only when the other end's flag is not set.
