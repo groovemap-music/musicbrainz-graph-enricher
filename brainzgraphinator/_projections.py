@@ -37,6 +37,12 @@ MB_RELATIONSHIP_MAP: dict[str, str] = {
 
 MEDIA_SOURCE = "musicbrainz"
 
+# Every MATCH of a node by its id carries `USING INDEX SEEK`, here and below. Without it the plan
+# depends on the statistics Neo4j has at that moment: for the same single message, one run looked up
+# the one Release id and another read the whole index of them, which costs more with every release in
+# the graph. The plain `USING INDEX` allows that scan too. A hint needs a named node and stands
+# between the pattern and WHERE, in an OPTIONAL MATCH as well. MERGE takes no hint.
+
 # Medium is a vocabulary node shared with the Discogs enricher, so only a medium the stale sweep
 # just left without any ISSUED_ON edge, from any catalog, is a candidate; and only when nothing
 # but its own outgoing IN_FAMILY edge touches it. MediaFamily nodes are never pruned.
@@ -67,7 +73,8 @@ PRUNE_ORPHAN_MEDIUM = (
 # _media_lock_args.
 LOCK_MEDIA_FAMILIES_CYPHER = (
     "UNWIND $rows AS row "
-    "OPTIONAL MATCH (:Release {id: row.discogs_id})-[stale:ISSUED_ON]->(:Medium)-[:IN_FAMILY]->(stale_family:MediaFamily) "
+    "OPTIONAL MATCH (r:Release {id: row.discogs_id})-[stale:ISSUED_ON]->(:Medium)-[:IN_FAMILY]->(stale_family:MediaFamily) "
+    "USING INDEX SEEK r:Release(id) "
     "WHERE stale.source = $source "
     "WITH collect(DISTINCT stale_family.name) AS stale_names "
     "UNWIND $families + stale_names AS name "
@@ -79,7 +86,8 @@ LOCK_MEDIA_FAMILIES_CYPHER = (
 
 LOCK_MEDIA_MEDIUMS_CYPHER = (
     "UNWIND $rows AS row "
-    "OPTIONAL MATCH (:Release {id: row.discogs_id})-[stale:ISSUED_ON]->(stale_medium:Medium) "
+    "OPTIONAL MATCH (r:Release {id: row.discogs_id})-[stale:ISSUED_ON]->(stale_medium:Medium) "
+    "USING INDEX SEEK r:Release(id) "
     "WHERE stale.source = $source AND NOT stale_medium.id IN row.medium_ids "
     "WITH collect(DISTINCT stale_medium.id) AS stale_ids "
     "UNWIND $items + [id IN stale_ids WHERE NOT id IN $item_ids | {medium: id}] AS item "
@@ -95,7 +103,7 @@ LOCK_MEDIA_MEDIUMS_CYPHER = (
     "CALL { "
     "    WITH item "
     "    WITH item WHERE item.family IS NULL "
-    "    MATCH (m:Medium {id: item.medium}) "
+    "    MATCH (m:Medium {id: item.medium}) USING INDEX SEEK m:Medium(id) "
     "    SET m._lock = true "
     "    REMOVE m._lock "
     "}"
@@ -125,7 +133,7 @@ async def lock_media_in_order(tx: Any, rows: list[dict[str, Any]], edge_rows: li
 
 
 RELEASE_MEDIA_SUMMARY_CYPHER = (
-    "MATCH (r:Release {id: $discogs_id}) "
+    "MATCH (r:Release {id: $discogs_id}) USING INDEX SEEK r:Release(id) "
     "SET r.mb_media_families = $families, "
     "    r.mb_medium_count = $medium_count "
     "WITH r "
@@ -136,7 +144,7 @@ RELEASE_MEDIA_SUMMARY_CYPHER = (
 )
 
 RELEASE_MEDIA_EDGES_CYPHER = (
-    "MATCH (r:Release {id: $discogs_id}) "
+    "MATCH (r:Release {id: $discogs_id}) USING INDEX SEEK r:Release(id) "
     "UNWIND $items AS item "
     "MERGE (m:Medium {id: item.medium}) "
     "    ON CREATE SET m.family = item.family, m.label = item.label "
@@ -259,7 +267,8 @@ async def create_relationship_edges(
             continue
         # Cypher relationship types cannot be parameters; edge_type is restricted to the map.
         result = await tx.run(
-            f"MATCH (a:Artist {{id: $source_id}}) MATCH (b:Artist {{id: $target_id}}) {_edge_merge(edge_type)} {_edge_assertion('$dump_version', '$owner')}",
+            "MATCH (a:Artist {id: $source_id}) USING INDEX SEEK a:Artist(id) MATCH (b:Artist {id: $target_id}) USING INDEX SEEK b:Artist(id) "
+            f"{_edge_merge(edge_type)} {_edge_assertion('$dump_version', '$owner')}",
             source_id=edge_source_id,
             target_id=edge_target_id,
             dump_version=dump_version,
@@ -490,7 +499,7 @@ def _gated_cypher(label: str, var: str, fields: list[tuple[str, str]], *, batch:
     # Artists also report the relations digest of their last fully projected relation set.
     extra = f", {var}.mb_relations_hash AS relations_hash" if relations else ""
     return (
-        f"{prefix}MATCH ({var}:{label} {{id: {match_id}}}) "
+        f"{prefix}MATCH ({var}:{label} {{id: {match_id}}}) USING INDEX SEEK {var}:{label}(id) "
         f"WITH {with_row}, {_is_older(var, version)} AS stale, {_is_newer(var, version)} AS newer "
         f"WITH {with_row}, stale, newer, coalesce(NOT stale AND ({held_elsewhere}{preset}), false) AS ambiguous, {var}.mbid AS held_mbid "
         f"WITH {with_row}, stale, newer, ambiguous, held_mbid, (NOT stale AND NOT ambiguous AND {differs}) AS changed "
@@ -748,7 +757,7 @@ def _ambiguity_cypher(label: str, cleared: list[str]) -> str:
     cleared_set = ", ".join(f"n.{prop} = null" for prop in cleared)
     return (
         "UNWIND $rows AS row "
-        f"MATCH (n:{label} {{id: row.discogs_id}}) "
+        f"MATCH (n:{label} {{id: row.discogs_id}}) USING INDEX SEEK n:{label}(id) "
         "SET n._ambiguity_lock = true REMOVE n._ambiguity_lock "
         f"WITH n, row, {_is_older('n', 'row.mb_dump_version')} AS stale, {_is_newer('n', 'row.mb_dump_version')} AS newer "
         "WHERE NOT stale "
@@ -1045,7 +1054,7 @@ async def enrich_release_group(tx: Any, record: dict[str, Any], stats: dict[str,
 
 RELEASE_MEDIA_SUMMARY_BATCH_CYPHER = (
     "UNWIND $rows AS row "
-    "MATCH (r:Release {id: row.discogs_id}) "
+    "MATCH (r:Release {id: row.discogs_id}) USING INDEX SEEK r:Release(id) "
     "SET r.mb_media_families = row.families, "
     "    r.mb_medium_count = row.medium_count "
     "WITH r, row "
@@ -1057,7 +1066,7 @@ RELEASE_MEDIA_SUMMARY_BATCH_CYPHER = (
 
 RELEASE_MEDIA_EDGES_BATCH_CYPHER = (
     "UNWIND $items AS item "
-    "MATCH (r:Release {id: item.discogs_id}) "
+    "MATCH (r:Release {id: item.discogs_id}) USING INDEX SEEK r:Release(id) "
     "MERGE (m:Medium {id: item.medium}) "
     "    ON CREATE SET m.family = item.family, m.label = item.label "
     "MERGE (f:MediaFamily {name: item.family}) "
@@ -1308,7 +1317,8 @@ async def create_relationship_edges_batch(
         # Cypher relationship types cannot be parameters; edge_type is restricted to the map.
         result = await tx.run(
             "UNWIND $rows AS row "
-            "MATCH (a:Artist {id: row.source_id}) MATCH (b:Artist {id: row.target_id}) "
+            "MATCH (a:Artist {id: row.source_id}) USING INDEX SEEK a:Artist(id) "
+            "MATCH (b:Artist {id: row.target_id}) USING INDEX SEEK b:Artist(id) "
             f"{_edge_merge(edge_type)} {_edge_assertion('row.dump_version', 'row.owner')} "
             "RETURN row.owner AS owner, count(*) AS matched",
             rows=rows,
@@ -1335,7 +1345,8 @@ async def stamp_relationship_edges_batch(tx: Any, relations: list[tuple[str, dic
     for edge_type, rows in _edge_rows(relations, versions).by_type.items():
         await tx.run(
             "UNWIND $rows AS row "
-            f"MATCH (:Artist {{id: row.source_id}})-[r:{edge_type}]->(:Artist {{id: row.target_id}}) "
+            f"MATCH (a:Artist {{id: row.source_id}})-[r:{edge_type}]->(b:Artist {{id: row.target_id}}) "
+            "USING INDEX SEEK a:Artist(id) USING INDEX SEEK b:Artist(id) "
             "WHERE r.source = 'musicbrainz' AND row.dump_version IS NOT NULL "
             "AND (r.mb_dump_version IS NULL OR row.dump_version > r.mb_dump_version "
             "     OR (row.dump_version = r.mb_dump_version AND NOT row.owner IN coalesce(r.mb_owners, []))) "
@@ -1400,7 +1411,8 @@ async def enrich_artists_batch(tx: Any, records: list[dict[str, Any]], stats: di
         # stamping path above), so the next record of the artist projects it again.
         rows = [{"id": owner, "hash": digest if complete.get(owner, True) else None} for owner, digest in digests.items()]
         await tx.run(
-            "UNWIND $rows AS row MATCH (a:Artist {id: row.id}) WHERE coalesce(a.mb_relations_hash, '') <> coalesce(row.hash, '') "
+            "UNWIND $rows AS row MATCH (a:Artist {id: row.id}) USING INDEX SEEK a:Artist(id) "
+            "WHERE coalesce(a.mb_relations_hash, '') <> coalesce(row.hash, '') "
             "SET a.mb_relations_hash = row.hash",
             rows=rows,
         )
@@ -1602,7 +1614,8 @@ async def withdraw_stale_nodes(tx: Any, data_type: str, version: str, *, unstamp
     candidates = [row["id"] async for row in result]
     if not candidates:
         return 0, 0
-    result = await tx.run(f"UNWIND $ids AS id MATCH (n:{label} {{id: id}}) WHERE {predicate} RETURN n.id AS id", ids=candidates, version=version)
+    by_id = f"UNWIND $ids AS id MATCH (n:{label} {{id: id}}) USING INDEX SEEK n:{label}(id) "
+    result = await tx.run(f"{by_id}WHERE {predicate} RETURN n.id AS id", ids=candidates, version=version)
     ids = [row["id"] async for row in result]
     if ids:
         if data_type == "releases":
@@ -1610,7 +1623,7 @@ async def withdraw_stale_nodes(tx: Any, data_type: str, version: str, *, unstamp
             await lock_media_in_order(tx, rows, [])
             await tx.run(RELEASE_MEDIA_SUMMARY_BATCH_CYPHER, rows=rows, source=MEDIA_SOURCE)
         removed = ", ".join(f"n.{prop}" for prop in withdrawn_properties(data_type))
-        await tx.run(f"UNWIND $ids AS id MATCH (n:{label} {{id: id}}) REMOVE {removed}", ids=ids)
+        await tx.run(f"{by_id}REMOVE {removed}", ids=ids)
     return len(candidates), len(ids)
 
 
