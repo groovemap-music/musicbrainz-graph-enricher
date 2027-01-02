@@ -119,6 +119,7 @@ def test_demo_outcome_requires_the_matched_node_enriched_and_the_other_untouched
 @pytest.mark.parametrize("path", ["scripts/demo.sh"])
 def test_demo_recipe_pulls_nothing(path: str) -> None:
     text = (ROOT / path).read_text()
-    assert "docker pull" not in text
+    # It may only print the command for the reader to run (tests/test_demo.py runs it without images).
+    assert all(line.strip().startswith("printf ") for line in text.splitlines() if "docker pull" in line)
     assert "--pull" not in text
     assert "bash scripts/demo.sh" in (ROOT / "Justfile").read_text()

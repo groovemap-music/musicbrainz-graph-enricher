@@ -2,8 +2,9 @@
 """Seed two Artist nodes and publish one fixture MusicBrainz event, for `just demo`.
 
 The pure parts (fixture data, seed statements, event body) are unit tested without any service.
-`seed` and `publish` talk to the throwaway Neo4j and RabbitMQ containers the recipe starts, and
-`verify` reads the result back so the demo reports what the service actually wrote.
+`seed` and `publish` talk to the throwaway Neo4j and RabbitMQ containers the recipe starts, `serve`
+runs the service with its health port on loopback only, and `verify` reads the result back so the
+demo reports what the service actually wrote.
 """
 
 from __future__ import annotations
@@ -16,8 +17,10 @@ import sys
 from typing import Any
 
 import aio_pika
+from common import HealthServer
 from neo4j import AsyncGraphDatabase
 
+from brainzgraphinator import brainzgraphinator as service
 from brainzgraphinator.catalog_contract import exchange_name
 
 
@@ -75,7 +78,26 @@ def succeeded(rows: list[dict[str, Any]]) -> bool:
 
 
 def _driver() -> Any:
-    return AsyncGraphDatabase.driver(os.environ["NEO4J_URI"], auth=(os.environ["NEO4J_USERNAME"], os.environ["NEO4J_PASSWORD"]))
+    # Until the event is written no node has `mbid`, and the server would warn about that on every
+    # read, in paragraphs that bury the result.
+    return AsyncGraphDatabase.driver(
+        os.environ["NEO4J_URI"],
+        auth=(os.environ["NEO4J_USERNAME"], os.environ["NEO4J_PASSWORD"]),
+        notifications_min_severity="OFF",
+    )
+
+
+class LoopbackHealthServer(HealthServer):
+    """The service's health server, reachable from this machine only; in a container it must listen on every interface."""
+
+    def server_bind(self) -> None:
+        self.server_address = ("127.0.0.1", self.server_address[1])
+        super().server_bind()
+
+
+def serve() -> None:
+    service.HealthServer = LoopbackHealthServer
+    service.cli([])
 
 
 async def seed() -> None:
@@ -125,11 +147,13 @@ async def verify(timeout: float) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("step", choices=["seed", "publish", "verify"])
+    parser.add_argument("step", choices=["seed", "serve", "publish", "verify"])
     parser.add_argument("--timeout", type=float, default=60.0)
     args = parser.parse_args(argv)
     if args.step == "seed":
         asyncio.run(seed())
+    elif args.step == "serve":
+        serve()
     elif args.step == "publish":
         asyncio.run(publish())
     else:

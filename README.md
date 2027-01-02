@@ -21,15 +21,17 @@ the tags. Pin the multi-platform index digest in production.
 ```bash
 mise install              # pinned Python, uv, just, and gitleaks
 just setup                # install locked dependencies
+docker pull neo4j:2026-community@sha256:dbc377fb9cd8fe8dabc19d3041b197d5ca0ef8bae514cea175b8df265e5b7a76
+docker pull rabbitmq:4
 just demo                 # throwaway Neo4j and RabbitMQ, two seeded nodes, one fixture event
 ```
 
 `just demo` starts a disposable loopback-only Neo4j and RabbitMQ, seeds two `Artist` nodes (Discogs
 ids `1001` and `1002`), starts the service, publishes one `artists` event that names `1001`, and
 prints what the graph holds: `1001` is enriched with the fixture's MusicBrainz data and `1002` is
-untouched. It pulls nothing, so both images must already be present: set `DEMO_NEO4J_IMAGE` and
-`DEMO_RABBITMQ_IMAGE` (an image ID works) if yours differ from the defaults in `scripts/demo.sh`.
-The containers are removed when it exits.
+untouched. It pulls nothing itself, hence the two `docker pull` lines; set `DEMO_NEO4J_IMAGE` and
+`DEMO_RABBITMQ_IMAGE` (an image ID works) to use images you already have. When it returns, the
+service has exited and the containers are removed.
 
 ### Run it against your own services
 
