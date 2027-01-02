@@ -275,22 +275,124 @@ class ProfiledTx:
 
 
 @pytest.mark.asyncio
-async def test_the_locks_cost_a_bounded_amount_per_membership(neo4j_driver: AsyncDriver) -> None:
-    """200 shared memberships of a group with 5,000 other members: only the first statement scans.
+async def test_edges_that_need_no_split_neither_end_the_split_early_nor_repeat(neo4j_driver: AsyncDriver) -> None:
+    """Chunks of 2 over 7 unmarked edges beside a Discogs one, which are only marked, and 5 shared ones."""
+    beside = [(f"m{number}", "G", props) for number in range(7) for props in (BY_GROUP, {**SHARED, **BY_GROUP})]
+    await seed(neo4j_driver, *beside, *((f"m{number}", "H", SHARED) for number in range(5)))
 
-    The cost of every statement is printed; `-rP` shows it.
+    async with asyncio.timeout(60):
+        with patch.object(service, "graph", neo4j_driver), patch.object(_projections, "WITHDRAWAL_CHUNK", 2):
+            assert await service.split_shared_memberships() == 5
+            assert await service.split_shared_memberships() == 0
+
+    assert await memberships(neo4j_driver) == {
+        **{(f"m{number}", "G"): [BY_GROUP, {**MB_EDGE, **BY_GROUP}] for number in range(7)},
+        **{(f"m{number}", "H"): [{"mb_created": True}, MB_EDGE] for number in range(5)},
+    }
+
+
+CANDIDATES, CROWD = 200, 5000
+RETRACTED = 20
+
+
+async def split_step(tx: Any, members: int) -> None:
+    assert await _projections.split_shared_memberships(tx) == (members, members // 2)
+
+
+async def withdraw_step(tx: Any, members: int) -> None:
+    counts = await _projections.withdraw_stale_relationships(tx, "MEMBER_OF", "20261201", unstamped=False)
+    assert counts == (members, members // 2, members // 2)
+
+
+async def retract_step(tx: Any, members: int) -> None:
+    await _projections.retract_ambiguous_relationships(tx, [f"m{number}" for number in range(min(members, RETRACTED))], "20261201")
+
+
+async def seed_crowd(tx: Any, candidates: int, crowd: int) -> None:
+    """One group with `candidates` unmarked MusicBrainz members, every other one beside a Discogs edge, and a Discogs crowd."""
+    await (
+        await tx.run(
+            "MERGE (g:Artist {id: 'G'}) WITH g UNWIND range(0, $candidates - 1) AS n MERGE (m:Artist {id: 'm' + toString(n)}) "
+            "CREATE (m)-[r:MEMBER_OF]->(g) SET r = $shared "
+            "FOREACH (_ IN CASE WHEN n % 2 = 1 THEN [1] ELSE [] END | CREATE (m)-[:MEMBER_OF {listed_by_group: true}]->(g))",
+            candidates=candidates,
+            shared=SHARED,
+        )
+    ).consume()
+    await (
+        await tx.run(
+            "MATCH (g:Artist {id: 'G'}) UNWIND range(1, $crowd) AS n CREATE (:Artist {id: 'x' + toString(n)})-[:MEMBER_OF {listed_by_group: true}]->(g)",
+            crowd=crowd,
+        )
+    ).consume()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("statistics", ["fresh", "stale", "resampled"])
+@pytest.mark.parametrize(
+    ("step", "candidates", "scans_first"),
+    [(split_step, CANDIDATES, True), (withdraw_step, CANDIDATES, True), (retract_step, RETRACTED, False)],
+    ids=["split", "withdrawal", "retraction"],
+)
+async def test_no_statement_reads_the_graph_once_per_candidate(
+    neo4j_driver: AsyncDriver, step: Any, candidates: int, scans_first: bool, statistics: str
+) -> None:
+    """200 candidates in a group with 5,000 other members, whatever Neo4j knew when it planned.
+
+    fresh: planned right after the data was written, in the same session. stale: planned on a graph of
+    four memberships, and the cached plan kept. resampled: planned after the statistics were rebuilt.
+    The cost of every statement is printed; `-rP` shows it. With plans made for this graph, a
+    statement costs what its candidates' own neighbourhood does, whatever the crowd; only the first
+    one of a sweep passes over the memberships, once. A plan made for a tiny graph may make any
+    statement pass over them once, and never once per candidate (that is over 1,000,000 hits).
     """
-    rows = 200
-    await seed(neo4j_driver, *((f"m{number}", "G", SHARED) for number in range(rows)))
-    await run(neo4j_driver, "MATCH (g:Artist {id: 'G'}) UNWIND range(1, 5000) AS n CREATE (:Artist {id: 'x' + toString(n)})-[:MEMBER_OF]->(g)")
+    await run(neo4j_driver, "CALL db.clearQueryCaches()")
+    if statistics == "stale":
+        async with neo4j_driver.session(database="neo4j") as session, await session.begin_transaction() as tx:
+            await seed_crowd(tx, 4, 0)
+            await tx.commit()
+        async with neo4j_driver.session(database="neo4j") as session, await session.begin_transaction() as tx:
+            primed = ProfiledTx(tx)
+            await step(primed, 4)
+            assert len(primed.profiles) > 3  # every statement is planned and cached
+            await tx.rollback()
+        await run(neo4j_driver, "MATCH (n) DETACH DELETE n")
 
-    async with neo4j_driver.session(database="neo4j") as session, await session.begin_transaction() as tx:
-        profiled = ProfiledTx(tx)
-        assert await _projections.split_shared_memberships(profiled) == (rows, rows)
-        await tx.commit()
+    async with neo4j_driver.session(database="neo4j") as session:
+        async with await session.begin_transaction() as tx:
+            await seed_crowd(tx, CANDIDATES, CROWD)
+            await tx.commit()
+        if statistics == "resampled":
+            await (await session.run("CALL db.resampleOutdatedIndexes()")).consume()
+            await (await session.run("CALL db.prepareForReplanning()")).consume()
+        async with await session.begin_transaction() as tx:
+            profiled = ProfiledTx(tx)
+            await step(profiled, CANDIDATES)
+            await tx.commit()
 
     for position, (hits, names) in enumerate(profiled.profiles):
-        print(f"split statement {position}: {hits} db hits for {rows} memberships, {names}")
-    for hits, names in profiled.profiles[1:]:
-        assert not [name for name in names if "Scan" in name], names
-        assert hits < 200 * rows, (hits, names)
+        print(f"{statistics} statement {position}: {hits} db hits for {candidates} candidates, {names}")
+    one_pass = 10 * (CROWD + 2 * CANDIDATES)
+    for position, (hits, names) in enumerate(profiled.profiles):
+        assert not [name for name in names if "AllRelationshipsScan" in name], names
+        passes = statistics == "stale" or (scans_first and position == 0)
+        assert hits < 200 * candidates + (one_pass if passes else 0), (position, hits, names)
+
+
+@pytest.mark.asyncio
+async def test_a_start_with_nothing_to_split_passes_over_the_memberships_once(neo4j_driver: AsyncDriver) -> None:
+    async with neo4j_driver.session(database="neo4j") as session:
+        async with await session.begin_transaction() as tx:
+            await seed_crowd(tx, CANDIDATES, CROWD)
+            await _projections.split_shared_memberships(tx)
+            await tx.commit()
+        async with await session.begin_transaction() as tx:
+            profiled = ProfiledTx(tx)
+            assert await _projections.split_shared_memberships(profiled) == (0, 0)
+            await tx.commit()
+        [total] = await run(neo4j_driver, "MATCH ()-[r:MEMBER_OF]->() RETURN count(r) AS n")
+
+    [(hits, names)] = profiled.profiles
+    print(f"nothing to split: {hits} db hits for {total['n']} memberships, {names}")
+    assert not [name for name in names if "AllRelationshipsScan" in name], names
+    assert hits < 10 * total["n"]

@@ -205,7 +205,15 @@ Discogs edge and relabelled it. At startup, before any consumer starts, the serv
 edge in the third row's state: a new `source: 'musicbrainz'`, `mb_created` edge beside it takes
 over its stamp and owners, and the old edge loses its MusicBrainz properties. It runs in chunks of
 1000, locks and re-reads each candidate as the withdrawal sweep does, and logs
-`relationships_split`; once every edge is split it finds nothing. A failure stops startup.
+`relationships_split`; once every edge is split it finds nothing. A failure stops startup. An edge
+without `mb_created` that has a Discogs edge beside it, the table's second row, needs no split: it
+only gets its `mb_created` back.
+
+A start with nothing left to split runs one statement: one pass over the `MEMBER_OF` edges, a few
+database hits each. Whether Discogs has an edge beside a MusicBrainz one is read once per chunk,
+from the members' own edges, here, in the withdrawal sweep and when an artist becomes ambiguous.
+It is never a subquery such as `NOT EXISTS { ... }`: Neo4j runs a subquery's plan once per row, and
+depending on its statistics it planned this one as a scan of every relationship in the graph.
 
 Each chunk locks the artists of its candidates first and the edges after them. The artists are
 sorted by their `id` property, compared as strings (`'10'` before `'2'`), the order this service's

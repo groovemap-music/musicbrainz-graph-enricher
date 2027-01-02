@@ -410,19 +410,47 @@ def _edge_assertion(version: str, owner: str) -> str:
     return f"ON CREATE SET r.mb_created = true SET r.mb_owners = {_owners('r', version, owner)}, r.mb_dump_version = {_newer_stamp('r', version)}"
 
 
-def _discogs_twin(start: str, var: str, end: str) -> str:
-    """Cypher: an edge of `var`'s type, from `start` to `end`, that carries no `source` (Discogs')."""
-    return f"EXISTS {{ MATCH ({start})-[twin]->({end}) WHERE type(twin) = type({var}) AND twin.source IS NULL }}"
+# ── Is there a Discogs edge beside a MusicBrainz one? ────────────────────
+#
+# Withdrawing the MusicBrainz claim on a shared-type edge must keep the edge when this service did
+# not create it, or cannot tell it did (no `mb_created`), and it is the one edge of its type between
+# the two artists: Discogs may assert it. When Discogs holds its own edge beside it, the MusicBrainz
+# one goes, whatever the mark says.
+#
+# Never ask that inside a statement, as `NOT EXISTS { (s)-[twin]->(t) }` or any other subquery or
+# pattern evaluated per row. Neo4j runs such a subquery's plan once for every incoming row (the
+# Apply operators), and with the statistics of a small or changing graph it planned that as a scan
+# of every relationship: 200 candidates read a graph of 5,200 relationships 200 times. So each
+# statement below has one pattern and no incoming rows: whatever the planner picks, it passes over
+# the relationships at most once per chunk. The index hint makes it start at the members themselves.
+_UNMARKED = f"r.source = '{RELATIONSHIP_SOURCE}' AND r.mb_created IS NULL"
+DISCOGS_MEMBERSHIPS_CYPHER = (
+    "MATCH (s:Artist)-[twin:MEMBER_OF]->(t) USING INDEX s:Artist(id) "
+    "WHERE s.id IN $members AND twin.source IS NULL RETURN DISTINCT s.id AS member, t.id AS band"
+)
+UNMARKED_MEMBERSHIPS_CYPHER = (
+    f"MATCH (s)-[r:MEMBER_OF]->(t) WHERE elementId(r) IN $ids AND {_UNMARKED} RETURN elementId(r) AS id, s.id AS member, t.id AS band"
+)
+UNCLAIM_MEMBERSHIPS_CYPHER = (
+    f"MATCH ()-[r:MEMBER_OF]->() WHERE elementId(r) IN $ids AND {_UNMARKED} REMOVE r.source, r.mb_dump_version, r.mb_owners RETURN count(*) AS n"
+)
 
 
-def _unclaim_only(start: str, var: str, end: str) -> str:
-    """Cypher: whether withdrawing the MusicBrainz claim on shared-type edge `var` must keep the edge.
+async def shared_memberships(tx: Any, ids: list[str]) -> tuple[list[str], list[str]]:
+    """Sort the unmarked MusicBrainz memberships among the edges `ids` into (shared, beside).
 
-    Only an edge this service did not create, or cannot tell it created, and that is the one edge of
-    its type between the two artists: Discogs may assert it. When Discogs holds its own edge beside
-    it, the MusicBrainz one goes, whatever the mark says.
+    A shared edge is the only MEMBER_OF between its artists, so it may hold Discogs' assertion too;
+    beside one, Discogs has its own edge. Edges that carry `mb_created`, or are gone, are in neither.
+    The caller holds the edges' locks.
     """
-    return f"({var}.mb_created IS NULL AND NOT {_discogs_twin(start, var, end)})"
+    if not ids:
+        return [], []
+    edges = [(row["id"], (row["member"], row["band"])) async for row in await tx.run(UNMARKED_MEMBERSHIPS_CYPHER, ids=ids)]
+    if not edges:
+        return [], []
+    result = await tx.run(DISCOGS_MEMBERSHIPS_CYPHER, members=sorted({member for _, (member, _) in edges}))
+    discogs = {(row["member"], row["band"]) async for row in result}
+    return [edge for edge, ends in edges if ends not in discogs], [edge for edge, ends in edges if ends in discogs]
 
 
 def _gated_cypher(label: str, var: str, fields: list[tuple[str, str]], *, batch: bool, relations: bool = False) -> str:
@@ -731,20 +759,37 @@ def _ambiguity_cypher(label: str, cleared: list[str]) -> str:
 # the ambiguity's dump or an older one go (an older one would only be swept at the end of the dump);
 # one a newer dump already asserted stays, as that dump has not decided yet. Each is treated as the
 # withdrawal sweep treats it: deleted, or only unclaimed when it is a shared edge Discogs may hold
-# (see `_unclaim_only`). Both artists lose `mb_relations_hash`, so the next record of the other one
+# (see `shared_memberships`). Both artists lose `mb_relations_hash`, so the next record of the other one
 # projects its relations again instead of passing the relations digest as unchanged; the edge is
 # written back once the node is no longer ambiguous for the record's dump.
+_ARTIST_EDGE_TYPES = "|".join(sorted(set(MB_RELATIONSHIP_MAP.values())))
 RETRACT_AMBIGUOUS_RELATIONSHIPS_CYPHER = (
-    "MATCH (a:Artist)-[r]-(:Artist) "
-    "WHERE a.id IN $ids AND type(r) IN $types AND r.source = 'musicbrainz' AND coalesce(r.mb_dump_version, '') <= $version "
+    f"MATCH (a:Artist)-[r:{_ARTIST_EDGE_TYPES}]-(:Artist) USING INDEX a:Artist(id) "
+    "WHERE a.id IN $ids AND r.source = 'musicbrainz' AND coalesce(r.mb_dump_version, '') <= $version "
     "WITH DISTINCT r "
+    "SET r._retract_lock = true REMOVE r._retract_lock "
     "WITH r, startNode(r) AS s, endNode(r) AS t "
     "REMOVE s.mb_relations_hash, t.mb_relations_hash "
-    f"WITH r, (type(r) IN $shared AND {_unclaim_only('s', 'r', 't')}) AS unclaim "
-    "FOREACH (_ IN CASE WHEN unclaim THEN [1] ELSE [] END | SET r.source = null, r.mb_dump_version = null, r.mb_owners = null) "
-    "WITH r, unclaim WHERE NOT unclaim "
-    "DELETE r"
+    "RETURN elementId(r) AS id, type(r) IN $shared AS shared"
 )
+DELETE_RETRACTED_CYPHER = f"MATCH ()-[r:{_ARTIST_EDGE_TYPES}]->() WHERE elementId(r) IN $ids AND r.source = '{RELATIONSHIP_SOURCE}' DELETE r"
+
+
+async def retract_ambiguous_relationships(tx: Any, ids: list[str], version: str) -> None:
+    """Retract every MusicBrainz relationship of dump `version` or older that touches the artists `ids` (see above)."""
+    result = await tx.run(
+        RETRACT_AMBIGUOUS_RELATIONSHIPS_CYPHER,
+        ids=ids,
+        version=version,
+        shared=sorted(SHARED_EDGE_TYPES),
+    )
+    edges = [(row["id"], row["shared"]) async for row in result]
+    unclaim, _ = await shared_memberships(tx, [edge for edge, shared in edges if shared])
+    if unclaim:
+        await (await tx.run(UNCLAIM_MEMBERSHIPS_CYPHER, ids=unclaim)).consume()
+    if delete := [edge for edge, _ in edges if edge not in set(unclaim)]:
+        await (await tx.run(DELETE_RETRACTED_CYPHER, ids=delete)).consume()
+
 
 # Write-lock the artists a relationship write is about to connect, in id order, and read whether
 # each is ambiguous only once it holds the lock. The ambiguity statement locks its node before it
@@ -752,7 +797,7 @@ RETRACT_AMBIGUOUS_RELATIONSHIPS_CYPHER = (
 # for this write to commit and then retracts what it wrote. Read without the lock, a mark committed
 # between the read and the MERGE would be missed and the edge kept.
 LOCK_ARTIST_ENDPOINTS_CYPHER = (
-    "UNWIND $ids AS id MATCH (n:Artist {id: id}) "
+    "UNWIND $ids AS id MATCH (n:Artist {id: id}) USING INDEX n:Artist(id) "
     "SET n._edge_lock = true REMOVE n._edge_lock "
     "WITH n WHERE n.mb_ambiguous_mbids IS NOT NULL "
     "RETURN n.id AS id, n.mb_dump_version AS stamp"
@@ -810,13 +855,7 @@ async def refuse_ambiguous(tx: Any, data_type: str, rows: list[dict[str, Any]]) 
             if row["discogs_id"] in changed:
                 by_version.setdefault(row["mb_dump_version"] or "", []).append(row["discogs_id"])
         for version, ids in sorted(by_version.items()):
-            await tx.run(
-                RETRACT_AMBIGUOUS_RELATIONSHIPS_CYPHER,
-                ids=sorted(set(ids)),
-                version=version,
-                types=sorted(set(MB_RELATIONSHIP_MAP.values())),
-                shared=sorted(SHARED_EDGE_TYPES),
-            )
+            await retract_ambiguous_relationships(tx, sorted(set(ids)), version)
     if changed and data_type == "releases":
         media_rows: list[dict[str, Any]] = [
             {"discogs_id": discogs_id, "families": None, "medium_count": None, "medium_ids": []} for discogs_id in changed
@@ -1477,7 +1516,7 @@ _STAMP_PROPERTIES = ("mb_hash", "mb_updated_at", "mb_dump_version", "mb_ambiguou
 # between the two artists, holds both catalogs' assertion until the startup split or the next
 # Discogs write separates it: withdrawing it removes the MusicBrainz claim (`source`, the stamp and
 # the owners) and keeps the edge. Beside a Discogs edge of its own, a MusicBrainz edge is always
-# deleted (`_unclaim_only`).
+# deleted (`shared_memberships`).
 SHARED_EDGE_TYPES = frozenset({"MEMBER_OF"})
 
 WITHDRAWAL_CHUNK = 1000
@@ -1561,18 +1600,21 @@ async def withdraw_stale_relationships(
     candidates = [row["id"] async for row in result]
     if not candidates:
         return 0, 0, 0
-    still_stale = f"UNWIND $ids AS id MATCH (s)-[r:{edge_type}]->(t) WHERE elementId(r) = id AND {predicate} "
-    owned = "" if edge_type not in SHARED_EDGE_TYPES else f"AND NOT {_unclaim_only('s', 'r', 't')} "
-    result = await tx.run(f"{still_stale}{owned}DELETE r RETURN count(*) AS n", ids=candidates, version=version)
-    deleted = int((await result.single())["n"])
     unclaimed = 0
+    shared: list[str] = []
     if edge_type in SHARED_EDGE_TYPES:
-        result = await tx.run(
-            f"{still_stale}AND {_unclaim_only('s', 'r', 't')} REMOVE r.source, r.mb_dump_version, r.mb_owners RETURN count(*) AS n",
-            ids=candidates,
-            version=version,
-        )
+        # Under the locks: a write that stamped a candidate meanwhile keeps its claim.
+        still_stale = f"MATCH ()-[r:{edge_type}]->() WHERE elementId(r) IN $ids AND {predicate} RETURN elementId(r) AS id"
+        stale = [row["id"] async for row in await tx.run(still_stale, ids=candidates, version=version)]
+        shared, _ = await shared_memberships(tx, stale)
+    if shared:
+        result = await tx.run(UNCLAIM_MEMBERSHIPS_CYPHER, ids=shared)
         unclaimed = int((await result.single())["n"])
+    # An edge only unclaimed above no longer carries `source`, so this leaves it alone.
+    result = await tx.run(
+        f"MATCH ()-[r:{edge_type}]->() WHERE elementId(r) IN $ids AND {predicate} DELETE r RETURN count(*) AS n", ids=candidates, version=version
+    )
+    deleted = int((await result.single())["n"])
     return len(candidates), deleted, unclaimed
 
 
@@ -1732,7 +1774,7 @@ async def prune_applied(tx: Any, data_type: str, version: str, *, limit: int = P
 # longer lists deletes the edge, as it deletes every edge without `source: 'musicbrainz'`. Until
 # Discogs writes one of the two artists again, a source-less edge with `mb_created` reads as
 # "unattributed", not as Discogs'. Nothing here reads that mark: beside it, the MusicBrainz edge is
-# still deleted when MusicBrainz withdraws it (`_unclaim_only` counts any source-less edge as
+# still deleted when MusicBrainz withdraws it (`shared_memberships` counts any source-less edge as
 # Discogs'), and the marked edge itself is never touched.
 #
 # Lock order: the artists of the whole chunk, sorted, then the edges. Creating an edge locks its
@@ -1751,7 +1793,12 @@ async def prune_applied(tx: Any, data_type: str, version: str, *, limit: int = P
 # list, as listed. When it holds the later of two artists and wants the earlier, the two can still
 # deadlock. Neo4j then fails one side with a TransientError, so the retry stays: run this only
 # through `session.execute_write`, which runs the transaction again.
-_SHARED_MEMBERSHIP = f"r.source = '{RELATIONSHIP_SOURCE}' AND {_unclaim_only('s', 'r', 't')}"
+#
+# A chunk reads unmarked MusicBrainz edges, which an older Discogs enricher also left beside an edge
+# of its own, and only then finds out which are shared (`shared_memberships`). An unmarked edge
+# beside a Discogs one is MusicBrainz's alone, so it gets the mark every such edge has now. Every
+# candidate so leaves the set the next chunk reads: a chunk of edges that need no split neither
+# ends the sweep early nor comes back for ever.
 
 
 async def split_shared_memberships(tx: Any, *, limit: int | None = None) -> tuple[int, int]:
@@ -1759,12 +1806,11 @@ async def split_shared_memberships(tx: Any, *, limit: int | None = None) -> tupl
 
     Candidates are read without a lock, then their artists and then the edges are write-locked (see
     the lock order above), and the edges are re-read before anything changes, so a Discogs write or
-    another replica's split committed meanwhile is seen. Idempotent: a split edge no longer
-    matches. A chunk is `WITHDRAWAL_CHUNK` edges unless `limit` says otherwise.
+    another replica's split committed meanwhile is seen. Idempotent: a split or marked edge is no
+    longer a candidate. A chunk is `WITHDRAWAL_CHUNK` candidates unless `limit` says otherwise.
     """
     result = await tx.run(
-        f"MATCH (s:Artist)-[r:MEMBER_OF]->(t:Artist) WHERE {_SHARED_MEMBERSHIP} WITH s, r, t LIMIT $limit "
-        "RETURN elementId(r) AS id, s.id AS member, t.id AS band",
+        f"MATCH (s)-[r:MEMBER_OF]->(t) WHERE {_UNMARKED} WITH s, r, t LIMIT $limit RETURN elementId(r) AS id, s.id AS member, t.id AS band",
         limit=WITHDRAWAL_CHUNK if limit is None else limit,
     )
     rows = [(row["id"], row["member"], row["band"]) async for row in result]
@@ -1773,14 +1819,20 @@ async def split_shared_memberships(tx: Any, *, limit: int | None = None) -> tupl
     candidates = [edge for edge, _, _ in rows]
     artists = sorted({artist for _, *ends in rows for artist in ends})
     await (await tx.run(LOCK_ARTIST_ENDPOINTS_CYPHER, ids=artists)).consume()
-    lock_edges = "UNWIND $ids AS id MATCH ()-[r:MEMBER_OF]->() WHERE elementId(r) = id SET r._split_lock = true REMOVE r._split_lock"
+    lock_edges = "MATCH ()-[r:MEMBER_OF]->() WHERE elementId(r) IN $ids SET r._split_lock = true REMOVE r._split_lock"
     await (await tx.run(lock_edges, ids=candidates)).consume()
+    shared, beside = await shared_memberships(tx, candidates)
+    if beside:
+        mark = f"MATCH ()-[r:MEMBER_OF]->() WHERE elementId(r) IN $ids AND {_UNMARKED} SET r.mb_created = true"
+        await (await tx.run(mark, ids=beside)).consume()
+    if not shared:
+        return len(candidates), 0
     result = await tx.run(
-        f"UNWIND $ids AS id MATCH (s:Artist)-[r:MEMBER_OF]->(t:Artist) WHERE elementId(r) = id AND {_SHARED_MEMBERSHIP} "
+        f"MATCH (s)-[r:MEMBER_OF]->(t) WHERE elementId(r) IN $ids AND {_UNMARKED} "
         f"CREATE (s)-[m:MEMBER_OF {{source: '{RELATIONSHIP_SOURCE}', mb_created: true}}]->(t) "
         "SET m.mb_dump_version = r.mb_dump_version, m.mb_owners = r.mb_owners "
         "REMOVE r.source, r.mb_dump_version, r.mb_owners SET r.mb_created = true "
         "RETURN count(*) AS n",
-        ids=candidates,
+        ids=shared,
     )
     return len(candidates), int((await result.single())["n"])
