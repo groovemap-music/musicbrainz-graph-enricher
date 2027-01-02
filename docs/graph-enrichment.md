@@ -400,14 +400,16 @@ of them**, whatever the order and batching:
   time each one is seen; a replay of the same dump writes nothing.
 
 "Same dump" is judged against the node's stamp. A record from a newer dump decides again from
-scratch: it is linked, and the verdict is cleared, unless that dump also brings another MBID. A
-record with no usable version counts as one more dump of its own. The MBID briefly written by the
+scratch: it is linked, and the verdict is cleared, unless that dump also brings another MBID. So
+does a record from a later run of a dump that was already complete (see
+[running the same dump again](#running-the-same-dump-again)). A record with no usable version counts as one more dump of its own. The MBID briefly written by the
 first record of an ambiguous dump is removed when the second arrives, so between those two
 deliveries the node may show it. Two records for one node written in separate transactions at the
 same moment can still race on the node, as any two concurrent writes of it can.
 
 Fix the duplicate Discogs link in MusicBrainz to resolve the ambiguity: the next dump then links
-the remaining entity.
+the remaining entity. If the producer chose the link wrongly, fix it there and run the same dump
+again.
 
 ## Dump versions and withdrawal
 
@@ -420,7 +422,8 @@ the same rule as `musicbrainz-sql-loader`'s ordering guard.
 the newest dump that asserted it as `mb_dump_version`. The stamp is written even when the
 payload-hash gate skips the enrichment, and even when the relations digest skips the relationship
 MERGEs, because an unchanged record is still present in the new dump. A replay of the same dump
-still writes nothing.
+writes nothing until that dump is complete; after that it is the dump's next run, and only raises
+the stamps (see [running the same dump again](#running-the-same-dump-again)).
 
 **Ordering.** A record from a dump older than the node's stamp writes nothing: not the node, its
 stamp, its relationships or its media. It is acknowledged and counted as `records_skipped_older`.
@@ -456,6 +459,59 @@ requeues the signal and the sweep runs again; it is idempotent. A signal whose `
 dump version is acknowledged without a sweep. `entities_withdrawn` and `relationships_withdrawn`
 count what it removed.
 
+### Running the same dump again
+
+A producer fix, such as a better choice of Discogs link, is normally shipped by extracting the
+current dump again. That second run carries the same `dump_version` as the first, so a stamp that
+held only the dump could not tell "the corrected record replaces the wrong one" from "two entities
+of one dump claim this node". The rule is:
+
+- **Within one run, two entities that claim one Discogs id are ambiguous**, in any order, in any
+  batching, across replicas and however often a message is delivered.
+- **Once a run is complete, a later record of the same dump belongs to the dump's next run**, which
+  counts as newer. It replaces the node's link, as a record of a newer dump would.
+
+The runs are numbered in the stamp: `20261201` for the first, then `20261201+001`, `20261201+002`.
+As strings these sort after every earlier run and before every later dump, so ordering, ambiguity,
+the applied-record ledger and the sweep treat a run exactly as they treat a dump. The second run is
+therefore also counted and swept on its own: what the first run wrote and the second does not assert
+(a wrong link that moved away, and its relationships) is withdrawn when the second completes, under
+the same checks. Like a new dump, a second run raises the stamp of everything it still asserts.
+
+**When a run is complete.** When its `extraction_complete` finds no dead letter of the run and the
+applied-record ledger holds at least as many of its records as `record_counts` says were sent.
+The stream's `(:MusicBrainzEnricherState)` node then records `completed_version` and
+`completed_started_at`, the signal's `started_at`. Every record's transaction reads that node, so all
+replicas number the next run alike. A signal closes the next run only if its `started_at` is later
+than the recorded one. The completed run's own signal, delivered again, repeats its sweep without a
+new count.
+
+**What does not open a new run:**
+
+- A run that was not complete: a dead letter, no count or a shortfall refused it. A corrected re-run
+  of that dump is still the same run, so a changed link is ambiguous and the signal stays refused.
+  The next dump resolves both. A run refused only for `withdrawal_share` was applied in full and
+  does count as complete.
+- `MB_WITHDRAWAL=false` or `log-only`, which record nothing. There, a corrected re-run leaves the
+  node ambiguous until the next dump.
+- A dump completed before this rule was released. Its re-run behaves as before.
+
+**An old message after completion.** Every message of a completed run was applied, but the broker
+delivers one again when its acknowledgement was lost. The messages do not say which run they are
+from, so it counts as one of the next run. Three cases follow:
+
+- No second run comes: the record is already in the graph, and only its stamp rises.
+- It arrives during the corrected run and names the wrong link: the node is **ambiguous**, whichever
+  of the two arrives first. The old message does not win, but the corrected link is missing until
+  the next run or dump. The service logs both MBIDs, as for any ambiguous node.
+- It arrives after the corrected run is complete as well: **it wins**, until the next dump or run.
+  The broker would have to hold the message through the whole second extraction. It hands a message
+  back as soon as the connection that held it closes, so this is not expected, but nothing here
+  rules it out.
+
+Only a run identifier on every record could close the last two. The producer sends `started_at` on
+`extraction_complete` only.
+
 ### When the sweep is refused
 
 The sweep removes whatever its dump did not stamp, so it runs only for a dump that was applied in
@@ -473,8 +529,9 @@ with `data_type`, `version`, `reason` and, past the dead-letter check, `expected
 the counts the share check read), recorded on the stream's `(:MusicBrainzEnricherState)` node
 (`blocked`, `blocked_version`, `blocked_reason`, `gate: skip_refused`), and shown in health as
 `unhealthy` with the stream under `withdrawal_blocked`. The signal is acknowledged and the service
-keeps consuming. A redelivery of the same signal, or a re-published one for the same dump version,
-repeats the decision, also after a restart.
+keeps consuming. A redelivery of the same signal repeats the decision, also after a restart. So does
+one re-published for the same dump, unless the dump was complete and this is the signal of a
+[later run](#running-the-same-dump-again).
 
 How a refusal ends depends on its reason:
 

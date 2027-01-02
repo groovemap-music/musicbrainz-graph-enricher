@@ -84,10 +84,12 @@ async def test_concurrent_deliveries_share_one_unwind_transaction() -> None:
         results = await asyncio.gather(*(service.on_label_message(d) for d in deliveries))
 
     assert graph.session.return_value.execute_write.await_count == 1
-    # The UNWIND, then the applied-record ledger for the same three records, in the same transaction.
-    assert tx.run.await_count == 2
-    assert tx.run.await_args_list[1].args[0] == _projections.mark_applied_query("labels")
-    assert tx.run.await_args_list[1].kwargs["rows"] == [{"id": f"mb{i}", "version": V} for i in (1, 2, 3)]
+    # Which run the records belong to, the UNWIND, then the applied-record ledger for the same three
+    # records, in the same transaction.
+    assert tx.run.await_count == 3
+    assert tx.run.await_args_list[0].args[0] == _projections.COMPLETED_RUN
+    assert tx.run.await_args_list[2].args[0] == _projections.mark_applied_query("labels")
+    assert tx.run.await_args_list[2].kwargs["rows"] == [{"id": f"mb{i}", "version": V} for i in (1, 2, 3)]
     assert [r.outcome for r in results] == ["processed", "processed", "skipped"]
     assert all(r.settlement is Settlement.ACK for r in results)
     assert [d.settlements for d in deliveries] == [[("ack", None)]] * 3

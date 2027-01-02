@@ -355,9 +355,42 @@ DUMP_VERSION_SHAPE = _match_keys.DUMP_VERSION_SHAPE
 dump_version_of = _match_keys.dump_version_of
 
 
+# One dump can be extracted more than once: the usual way to ship a producer fix, such as a corrected
+# Discogs link, is to run the same dump again. A run that came after a completed one must be able to
+# replace what that one wrote, while two entities that claim one node within a run stay ambiguous. So
+# a later run counts as a dump of its own, just newer than the run before it: its version is the
+# dump's with a run number behind a `+`, `20261201`, `20261201+001`, `20261201+002`. `+` sorts before
+# `-` and every digit, so string order still is the order of runs and dumps: after every earlier run,
+# before `20261201-000000` and before the next day. Everything here that compares versions (the
+# stamps, the ambiguity, the sweep, the ledger) then treats a run as it treats a dump.
+#
+# The messages do not say which run they belong to. A run is complete when its extraction_complete
+# found every record it counts in the applied-record ledger and no dead letter (`complete_run`,
+# recorded on the stream's state node). A record of a completed dump belongs to the next run.
+RUN_SEPARATOR = "+"
+
+
+class RunVersion(str):
+    """A dump version this service numbered itself. A message cannot carry one: its value is a plain `str`."""
+
+    __slots__ = ()
+
+
+def dump_of(version: str) -> str:
+    """The dump a run's version belongs to."""
+    return version.partition(RUN_SEPARATOR)[0]
+
+
+def next_run(version: str) -> str:
+    """The version of the run after `version`'s."""
+    dump, _, number = version.partition(RUN_SEPARATOR)
+    return f"{dump}{RUN_SEPARATOR}{int(number or 0) + 1:03d}"
+
+
 def record_dump_version(record: dict[str, Any]) -> str | None:
-    """Return the dump version a record is ordered and stamped by, or `None` when it has no usable one."""
-    return dump_version_of(record.get("dump_version"))
+    """Return the version a record is ordered and stamped by, or `None` when it has no usable one."""
+    version = record.get("dump_version")
+    return str(version) if isinstance(version, RunVersion) else dump_version_of(version)
 
 
 def _is_newer(var: str, version: str) -> str:
@@ -549,6 +582,8 @@ class Match(StrEnum):
 #     .blocked_version        the newest dump whose extraction_complete skipped the sweep
 #     .blocked_reason         why it skipped: a `RefusalReason`
 #     .gated_version, .gate   the newest extraction_complete decided, and what was decided
+#     .completed_version      the newest run this service applied in full (see `RunVersion`)
+#     .completed_started_at   when its extraction started, as its extraction_complete says
 #
 # A signal the dead letters let through can still be refused (see `RefusalReason`): it is then
 # recorded the same way, so a redelivery of it reuses the refusal and a clean newer dump lifts it.
@@ -607,6 +642,78 @@ LIFT_CONTRACT_BLOCK = (
 )
 
 
+COMPLETED_RUN = (
+    f"MATCH (s:{CONTRACT_STATE_LABEL} {{stream: $stream}}) WHERE s.completed_version IS NOT NULL "
+    "RETURN s.completed_version AS completed_version, s.completed_started_at AS completed_started_at ORDER BY completed_version DESC LIMIT 1"
+)
+COMPLETE_RUN = (
+    f"MATCH (s:{CONTRACT_STATE_LABEL} {{stream: $stream}}) WHERE s.completed_version IS NULL OR s.completed_version < $version "
+    "SET s.completed_version = $version, s.completed_started_at = $started_at"
+)
+
+
+class CompletedRun(NamedTuple):
+    """The newest run of a stream that this service applied in full."""
+
+    version: str
+    started_at: str | None
+
+
+async def completed_run(tx: Any, data_type: str) -> CompletedRun | None:
+    row = await (await tx.run(COMPLETED_RUN, stream=data_type)).single()
+    version = row.get("completed_version") if row else None
+    return CompletedRun(version, row.get("completed_started_at")) if isinstance(version, str) else None
+
+
+async def complete_run(tx: Any, data_type: str, version: str, started_at: str | None) -> None:
+    """Record that every record of run `version` was applied; its dump's later records are the next run's."""
+    await (await tx.run(COMPLETE_RUN, stream=data_type, version=version, started_at=started_at)).consume()
+
+
+def run_of(completed: CompletedRun | None, version: str) -> str:
+    """The run a record, or a dead letter, of dump `version` belongs to."""
+    return next_run(completed.version) if completed is not None and dump_of(completed.version) == version else version
+
+
+async def in_current_run(tx: Any, data_type: str, records: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """`records`, those of a completed dump numbered as its next run; read in the caller's transaction.
+
+    A message of a completed run that the broker delivers again cannot be told from one of the next
+    run, and is numbered as that one. See docs/graph-enrichment.md, "Running the same dump again".
+    """
+    completed = await completed_run(tx, data_type)
+    if completed is None:
+        return records
+    numbered = []
+    for record in records:
+        version = record_dump_version(record)
+        run = version if version is None else run_of(completed, version)
+        numbered.append(record if run == version else {**record, "dump_version": RunVersion(run)})
+    return numbered
+
+
+def _instant(value: Any) -> datetime | None:
+    try:
+        found = datetime.fromisoformat(value)
+    except TypeError, ValueError:
+        return None
+    return found if found.tzinfo is not None else found.replace(tzinfo=UTC)
+
+
+def signal_run(completed: CompletedRun | None, version: str, started_at: Any) -> tuple[str, bool]:
+    """The run an extraction_complete of dump `version` closes, and whether that run is already complete.
+
+    Only a signal whose extraction started later than the completed run's closes the next one. Any
+    other is the completed run's own, delivered or sent again (a resumed extraction keeps its start).
+    """
+    if completed is None or dump_of(completed.version) != version:
+        return version, False
+    started, completed_start = _instant(started_at), _instant(completed.started_at)
+    if started is not None and completed_start is not None and started > completed_start:
+        return next_run(completed.version), False
+    return completed.version, True
+
+
 class SweepGate(StrEnum):
     """What a stream's extraction_complete may do, given its persisted contract-violation state."""
 
@@ -631,7 +738,9 @@ class RefusalReason(StrEnum):
 
 
 async def flag_contract_violation(tx: Any, data_type: str, version: str | None) -> None:
-    """Record that this stream dead-lettered a record of dump `version` (None: not known)."""
+    """Record that this stream dead-lettered a record of dump `version` (None: not known), against its current run."""
+    if version is not None:
+        version = run_of(await completed_run(tx, data_type), version)
     await tx.run(FLAG_CONTRACT_VIOLATION, stream=data_type, version=version, now=datetime.now(UTC).isoformat())
 
 
@@ -742,7 +851,7 @@ async def lift_contract_block(tx: Any, data_type: str) -> bool:
 # again from scratch.
 #
 # "Same dump" is the node's stamp: a record from a newer dump replaces whatever the node holds, as a
-# re-pointed link should. A record with no usable version counts as one more dump.
+# re-pointed link should, and so does one from a later run of a completed dump (see `RunVersion`). A record with no usable version counts as one more dump.
 
 
 def _ambiguity_cypher(label: str, cleared: list[str]) -> str:

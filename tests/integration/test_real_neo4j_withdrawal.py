@@ -484,7 +484,8 @@ async def test_a_record_redelivered_behind_the_signal_is_restored(neo4j_driver: 
     await deliver(neo4j_driver, True, "artists", artist("mbid-A", "1", NEW))
     restored = (await mb_properties(neo4j_driver))["1"]
     assert restored["mbid"] == "mbid-A"
-    assert restored["mb_dump_version"] == NEW
+    # Applied after the signal found the dump complete, so it counts as the dump's next run.
+    assert restored["mb_dump_version"] == service._projections.next_run(NEW)
     assert restored["mb_hash"].startswith("v1:")
 
 

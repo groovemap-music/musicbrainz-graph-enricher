@@ -610,6 +610,8 @@ async def test_the_sweep_waits_for_records_delivered_before_it(monkeypatch: pyte
                 await release.wait()
                 order.append("record")
                 return Rows([{"matched_id": "1", "changed": True, "stale": False}])
+            if query == _projections.COMPLETED_RUN and not release.is_set():
+                return Rows([])  # the record asks which run it belongs to before it is written
             order.append("sweep")
             return Rows([])
 

@@ -1043,7 +1043,9 @@ async def check_file_completion(data: dict[str, Any], data_type: str, message: A
         # Withdraw what this dump no longer asserts before the stream is marked complete. A
         # failure raises, and the delivery is requeued and swept again: the sweep is idempotent.
         with _signal_in_progress(data_type):
-            await sweep_withdrawn(data_type, data.get("version"), data.get("record_counts"), attempt=broker_handouts(message))
+            await sweep_withdrawn(
+                data_type, data.get("version"), data.get("record_counts"), started_at=data.get("started_at"), attempt=broker_handouts(message)
+            )
 
         # extraction_complete is this type's terminal signal, so it must also
         # (re-)mark the type complete. completed_files is otherwise written only by
@@ -1175,7 +1177,7 @@ async def split_shared_memberships() -> int:
     return split
 
 
-async def sweep_withdrawn(data_type: str, version: Any, record_counts: Any = None, *, attempt: int = 0) -> None:
+async def sweep_withdrawn(data_type: str, version: Any, record_counts: Any = None, *, started_at: Any = None, attempt: int = 0) -> None:
     """Withdraw the MusicBrainz data the completed dump `version` no longer asserts for this stream.
 
     Nodes and artist relationships stamped by an older dump lose their MusicBrainz properties and
@@ -1196,7 +1198,9 @@ async def sweep_withdrawn(data_type: str, version: Any, record_counts: Any = Non
       of its relationships (and more than `WITHDRAWAL_SHARE_FLOOR` of them).
 
     Each decision reads the persisted state, so a restart in between does not lift it, and a
-    redelivered signal keeps its decision. The stream stays blocked until a newer dump completes
+    redelivered signal keeps its decision. Once every record is found applied, the run is recorded as
+    complete: a later record of the same dump, and a signal whose extraction started later, belong to
+    its next run, which is decided and swept as a newer dump is. The stream stays blocked until a newer dump completes
     and sweeps; that dump clears it. `WITHDRAWAL_MODE` "false" skips all of this, and "log-only"
     reports what would happen and writes nothing.
     """
@@ -1215,6 +1219,8 @@ async def sweep_withdrawn(data_type: str, version: Any, record_counts: Any = Non
     # A dead letter whose write failed is flushed first; if it still fails, this signal is retried.
     async with _contract_lock():
         await _flush_pending_violations(data_type)
+        completed = await _read(lambda tx: _projections.completed_run(tx, data_type))
+        dump_version, already_complete = _projections.signal_run(completed, dump_version, started_at)
         gate = await _contract_state_write(lambda tx: _projections.gate_withdrawal(tx, data_type, dump_version, dry_run=dry_run))
         if not dry_run:
             _forget_persisted_violations(data_type)  # the gate closed them; later ones are written again
@@ -1236,7 +1242,7 @@ async def sweep_withdrawn(data_type: str, version: Any, record_counts: Any = Non
         refusal = _projections.RefusalReason.NO_RECORD_COUNT
     else:
         applied = int(await _read(lambda tx: _projections.count_applied(tx, data_type, dump_version)) or 0)
-        if applied < expected:
+        if applied < expected and not already_complete:
             if attempt < SHORTFALL_REDELIVERIES and not dry_run:
                 logger.warning(
                     "⏳ Requeueing extraction_complete: fewer of its records were applied than it sent",
@@ -1256,6 +1262,11 @@ async def sweep_withdrawn(data_type: str, version: Any, record_counts: Any = Non
                 expected=expected,
                 applied=applied,
             )
+    if refusal is None and not already_complete and not dry_run:
+        # Before the share check: a run too large to sweep was still applied in full, so a corrected
+        # run of the same dump may replace it.
+        started = started_at if isinstance(started_at, str) else None
+        await _contract_state_write(lambda tx: _projections.complete_run(tx, data_type, dump_version, started))
     if refusal is None:
         plan = await _read(lambda tx: _projections.withdrawal_plan(tx, data_type, dump_version, proven=proven))
         if plan is not None and (_exceeds_share(plan.nodes, plan.nodes_held) or _exceeds_share(plan.relationships, plan.relationships_held)):
@@ -1485,8 +1496,9 @@ class WriteBatcher:
                 async def tx_fn(tx: Any) -> bool:
                     nonlocal outcome
                     stats = dict.fromkeys(enrichment_stats, 0)
-                    flags = await batch_projection(tx, records, stats)
-                    await _projections.mark_applied(tx, self.data_type, records)
+                    current = await _projections.in_current_run(tx, self.data_type, records)
+                    flags = await batch_projection(tx, current, stats)
+                    await _projections.mark_applied(tx, self.data_type, current)
                     outcome = (flags, stats)
                     return True
 
@@ -1512,8 +1524,9 @@ class WriteBatcher:
                 async def tx_fn(tx: Any) -> bool:
                     for key in stats:
                         stats[key] = 0
-                    written = bool(await self.enrich_fn(tx, item.record, stats))
-                    await _projections.mark_applied(tx, self.data_type, [item.record])
+                    current = await _projections.in_current_run(tx, self.data_type, [item.record])
+                    written = bool(await self.enrich_fn(tx, current[0], stats))
+                    await _projections.mark_applied(tx, self.data_type, current)
                     return written
 
                 await session.execute_write(tx_fn)
@@ -1566,8 +1579,9 @@ async def _write_single(data_type: str, enrich_fn: _projections.Projection, body
             async def tx_fn(tx: Any) -> bool:
                 for key in local_stats:
                     local_stats[key] = 0
-                written = bool(await enrich_fn(tx, body, local_stats))
-                await _projections.mark_applied(tx, data_type, [body])
+                current = await _projections.in_current_run(tx, data_type, [body])
+                written = bool(await enrich_fn(tx, current[0], local_stats))
+                await _projections.mark_applied(tx, data_type, current)
                 return written
 
             started = time.perf_counter()
