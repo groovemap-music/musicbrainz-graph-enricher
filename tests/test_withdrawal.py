@@ -230,7 +230,7 @@ def sweep_rules(*, proven: bool, nodes: list[str], edges: list[str], node_type: 
         def answer(parameters: dict[str, Any]) -> list[dict[str, Any]]:
             chunk = pending[: parameters["limit"]]
             del pending[: parameters["limit"]]
-            return [{"id": item} for item in chunk]
+            return [{"id": item, "source": "1", "target": "2"} for item in chunk]
 
         return answer
 
@@ -241,12 +241,8 @@ def sweep_rules(*, proven: bool, nodes: list[str], edges: list[str], node_type: 
         (f"MATCH (n:{node_type}) WHERE", take(pending_nodes)),
         (f"UNWIND $ids AS id MATCH (n:{node_type} {{id: id}}) WHERE", lambda p: [{"id": item} for item in p["ids"]]),
         ("DELETE r RETURN count(*)", lambda p: [{"n": len(p["ids"])}]),
-        (
-            "elementId(r) IN $ids AND r.source = 'musicbrainz' AND r.mb_dump_version",
-            lambda p: [{"id": item, "member": "1"} for item in p["ids"]],
-        ),  # re-read under the locks
         ("_membership_lock", []),  # every stale edge is marked as this service's own
-        ("MATCH ()-[r:MEMBER_OF]->() WHERE", take(pending_edges)),
+        ("MATCH (s)-[r:MEMBER_OF]->(t) WHERE", take(pending_edges)),
     ]
 
 
@@ -282,7 +278,7 @@ async def test_unstamped_data_is_withdrawn_only_once_an_earlier_dump_was_stamped
     selects = tx.queries("WITH n LIMIT $limit")
     assert "n.mb_dump_version IS NULL" in selects[0]  # unstamped pass first
     assert "n.mb_dump_version < $version" in selects[1]
-    assert not tx.queries("MATCH ()-[r:")  # only the artists stream owns relationships
+    assert not tx.queries("-[r:")  # only the artists stream owns relationships
 
 
 async def test_releases_lose_their_media_with_their_enrichment() -> None:
@@ -644,19 +640,31 @@ async def test_a_later_delivery_does_not_hold_up_the_sweep() -> None:
     assert tx.calls  # it swept
 
 
-async def test_relationship_withdrawal_deletes_every_stale_edge_of_a_type_only_musicbrainz_writes() -> None:
-    tx = ScriptedTx([("DELETE r", [{"n": 2}]), ("MATCH ()-[r:TAUGHT]->() WHERE", [{"id": "e1"}, {"id": "e2"}])])
+STALE = "r.source = 'musicbrainz' AND r.mb_dump_version < $version"
 
-    assert await _projections.withdraw_stale_relationships(tx, "TAUGHT", "20261201", unstamped=False) == (2, 2, 0)
 
-    _, (delete, parameters) = tx.calls
-    assert "WHERE elementId(r) IN $ids AND r.source = 'musicbrainz' AND r.mb_dump_version < $version DELETE r" in delete
+@pytest.mark.parametrize("edge_type", sorted(set(_projections.MB_RELATIONSHIP_MAP.values()) - _projections.SHARED_EDGE_TYPES))
+async def test_relationship_withdrawal_deletes_every_stale_edge_of_a_type_only_musicbrainz_writes(edge_type: str) -> None:
+    found = [{"id": "e1", "source": "2", "target": "10"}, {"id": "e2", "source": "30", "target": "2"}]
+    tx = ScriptedTx([("DELETE r", [{"n": 2}]), (f"MATCH (s)-[r:{edge_type}]->(t) WHERE", found)])
+
+    assert await _projections.withdraw_stale_relationships(tx, edge_type, "20261201", unstamped=False) == (2, 2, 0)
+
+    (read, read_parameters), lock_artists, (delete, parameters) = tx.calls
+    # The candidates are read without a lock: an edge lock here would come before the artists'.
+    assert f"WHERE {STALE} WITH s, r, t LIMIT $limit RETURN" in read and read_parameters == {"version": "20261201", "limit": 1000}
+    assert not any(write in read for write in ("SET ", "REMOVE ", "CREATE ", "DELETE "))
+    # Then both ends of every edge, each once and in the order of every relationship write here.
+    assert lock_artists == (_projections.LOCK_ARTIST_ENDPOINTS_CYPHER, {"ids": ["10", "2", "30"]})
+    # Then the edges, which are asked for the stamp again once they are locked.
+    assert delete.endswith(f"SET r._withdraw_lock = true REMOVE r._withdraw_lock WITH r WHERE {STALE} DELETE r RETURN count(*) AS n")
     assert parameters == {"ids": ["e1", "e2"], "version": "20261201"}
 
 
 async def test_relationship_withdrawal_spares_shared_edges_it_did_not_create() -> None:
     # e1 is marked, e2 is unmarked beside a Discogs edge, e3 is unmarked and alone; e4 was stamped
-    # by a newer dump before the sweep got its lock.
+    # by a newer dump before the sweep got its locks, which the delete and the unclaim ask again.
+    found = [{"id": f"e{band}", "source": "1", "target": target} for band, target in ((1, "4"), (2, "2"), (3, "3"), (4, "10"))]
     tx = ScriptedTx(
         [
             ("DELETE r", [{"n": 2}]),
@@ -668,29 +676,39 @@ async def test_relationship_withdrawal_spares_shared_edges_it_did_not_create() -
                     {"id": "e2", "member": "1", "band": "2", "discogs": False, "unmarked": True},
                     {"id": "d2", "member": "1", "band": "2", "discogs": True, "unmarked": False},
                     {"id": "e3", "member": "1", "band": "3", "discogs": False, "unmarked": True},
+                    {"id": "e4", "member": "1", "band": "10", "discogs": False, "unmarked": True},
                     {"id": "d9", "member": "1", "band": "9", "discogs": True, "unmarked": False},
                 ],
             ),
-            ("$version RETURN elementId(r)", [{"id": edge, "member": "1"} for edge in ("e1", "e2", "e3")]),
-            ("_withdraw_lock", [{"id": "e1"}, {"id": "e2"}, {"id": "e3"}, {"id": "e4"}]),
+            ("LIMIT $limit", found),
         ]
     )
 
     assert await _projections.withdraw_stale_relationships(tx, "MEMBER_OF", "20261201", unstamped=False) == (4, 2, 1)
 
-    parameters = dict(tx.calls)
-    assert parameters[_projections.LOCK_AND_READ_MEMBERSHIPS_CYPHER] == {"members": ["1"], "ids": ["e1", "e2", "e3"]}
-    # Only e3 is the one edge of its two artists: Discogs may hold it, so it only loses the claim,
-    # and then the delete, which asks for `source`, leaves it alone.
-    assert parameters[_projections.UNCLAIM_MEMBERSHIPS_CYPHER] == {"ids": ["e3"]}
-    assert "REMOVE r.source, r.mb_dump_version, r.mb_owners" in _projections.UNCLAIM_MEMBERSHIPS_CYPHER
-    delete = tx.calls[-1][0]
-    assert "AND r.source = 'musicbrainz' AND r.mb_dump_version < $version DELETE r" in delete
+    (read, _), lock_artists, lock_edges, (unclaim, unclaimed), (delete, deleted) = tx.calls
+    assert "SET " not in read
+    assert lock_artists == (_projections.LOCK_ARTIST_ENDPOINTS_CYPHER, {"ids": ["1", "10", "2", "3", "4"]})
+    assert lock_edges == (_projections.LOCK_AND_READ_MEMBERSHIPS_CYPHER, {"members": ["1"], "ids": ["e1", "e2", "e3", "e4"]})
+    # Only e3 and e4 are the one edge of their two artists: Discogs may hold them, so they are never
+    # deleted. e3 loses the claim; e4 is no longer stale, which the statement sees under the lock.
+    assert unclaimed == {"ids": ["e3", "e4"], "version": "20261201"}
+    assert f"r.mb_created IS NULL AND {STALE} REMOVE r.source, r.mb_dump_version, r.mb_owners" in unclaim
+    # The delete asks for `source` and the stamp, so it leaves both alone.
+    assert deleted == {"ids": ["e1", "e2", "e3", "e4"], "version": "20261201"}
+    assert f"WITH r WHERE {STALE} DELETE r" in delete
+
+
+async def test_nothing_to_withdraw_locks_nothing() -> None:
+    tx = ScriptedTx()
+
+    assert await _projections.withdraw_stale_relationships(tx, "MEMBER_OF", "20261201", unstamped=False) == (0, 0, 0)
+    assert len(tx.calls) == 1
 
 
 async def test_no_statement_looks_for_a_discogs_edge_once_per_row() -> None:
     """Neo4j runs a subquery's plan once per incoming row, and can plan it as a scan of every relationship."""
-    row = {"id": "e1", "member": "1", "band": "2", "shared": True, "n": 1, "discogs": False, "unmarked": True}
+    row = {"id": "e1", "member": "1", "band": "2", "source": "1", "target": "2", "shared": True, "n": 1, "discogs": False, "unmarked": True}
     split, withdrawal, retraction = (ScriptedTx([("MATCH", [row])]) for _ in range(3))
     await _projections.split_shared_memberships(split)
     await _projections.withdraw_stale_relationships(withdrawal, "MEMBER_OF", "20261201", unstamped=False)
