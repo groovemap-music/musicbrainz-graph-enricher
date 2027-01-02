@@ -121,6 +121,35 @@ async def test_a_run_times_every_index_mode_and_puts_the_data_back(stream: str, 
             assert f"USING INDEX SEEK {variable}:{label}(id)" in query, query
 
 
+@pytest.mark.asyncio
+async def test_a_measurement_waits_for_a_checkpoint_that_started_after_the_last_write(monkeypatch: pytest.MonkeyPatch) -> None:
+    driver, counts = FakeDriver(), iter([3, 3, 4, 4, 4, 5])
+    monkeypatch.setenv("BENCH_CONTAINER", "unused")
+    monkeypatch.setattr(bench_sweep, "completed_checkpoints", lambda: next(counts))
+
+    async def no_wait(_seconds: float) -> None: ...
+
+    monkeypatch.setattr(bench_sweep.asyncio, "sleep", no_wait)
+    await bench_sweep.wait_for_checkpoint(driver)
+    assert next(counts, None) is None  # the one under way at the last write, and the next
+    assert len(driver.queries) == 2
+
+
+@pytest.mark.asyncio
+async def test_the_wait_for_a_checkpoint_is_bounded(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    monkeypatch.setenv("BENCH_CONTAINER", "unused")
+    monkeypatch.setattr(bench_sweep, "completed_checkpoints", lambda: None)
+    monkeypatch.setattr(bench_sweep, "CHECKPOINT_WAIT_S", -1)
+    await bench_sweep.wait_for_checkpoint(FakeDriver())
+    assert "no completed checkpoint" in capsys.readouterr().err
+
+
+def test_every_procedure_called_exists_in_the_community_edition() -> None:
+    # `db.checkpoint()` is Enterprise only; these are not, per the operations manual.
+    called = set(re.findall(r"CALL (db[\w.]+)", (ROOT / "scripts/bench_sweep.py").read_text()))
+    assert called == {"db.awaitIndexes", "db.resampleOutdatedIndexes", "db.prepareForReplanning"}
+
+
 def test_the_launcher_pulls_nothing_and_says_what_to_pull(tmp_path: Path) -> None:
     docker = tmp_path / "docker"
     docker.write_text('#!/bin/sh\necho "$@" >> "$DOCKER_LOG"\nexit 1\n')

@@ -25,7 +25,8 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# The transaction log of the seed is not needed again, so keep only its newest file.
+# The transaction log of the seed is not needed again, so keep only its newest file. Community cannot
+# checkpoint on request, so it does every 10 s and bench_sweep.py waits for one (see there).
 docker run --detach --rm \
     --name "${container}" \
     --publish 127.0.0.1::7687 \
@@ -34,6 +35,8 @@ docker run --detach --rm \
     --env "NEO4J_server_memory_heap_max__size=${heap}" \
     --env "NEO4J_server_memory_pagecache_size=${pagecache}" \
     --env "NEO4J_db_tx__log_rotation_retention__policy=keep_none" \
+    --env "NEO4J_db_checkpoint=PERIODIC" \
+    --env "NEO4J_db_checkpoint_interval_time=10s" \
     "${image}" >/dev/null
 
 ready=false

@@ -12,6 +12,12 @@ Beside the sweep it times what the index costs (its build, its store size, raisi
 unchanged records, which every dump does to every node) and one read of every stale id, which is what
 a sweep that looked for its candidates once, instead of once per chunk, would pay without an index.
 
+Background writes are kept out of the timings. Community has no procedure that asks for a checkpoint
+(`db.checkpoint()` is Enterprise only), so bench-sweep.sh makes the server checkpoint every 10 s, and
+before each measurement the script waits, for a bounded time, until the server's log shows that one
+which started after the last write has completed. The checkpoints that fall into a measurement then
+only flush what it wrote itself.
+
 The record ledger is left empty: counting and pruning it is measured in docs/graph-enrichment.md.
 Reads NEO4J_URI / NEO4J_INTEGRATION_USER / NEO4J_INTEGRATION_PASSWORD (set by bench-sweep.sh).
 """
@@ -45,6 +51,7 @@ MODES = {"artists": ("none", "nodes", "edges"), "releases": ("none", "nodes")}
 MEDIA = 55  # the canonical taxonomy's media
 SEED_ROWS = 10_000
 STAMPED_RECORDS, STAMPED_BATCH = 20_000, 100
+CHECKPOINT_WAIT_S = 300
 NODE_INDEX, EDGE_INDEX = "bench_node_stamp", "bench_edge_stamp"
 
 
@@ -204,6 +211,36 @@ async def settle_statistics(driver: Any) -> None:
     await run(driver, "CALL db.awaitIndexes(7200)")
     await run(driver, "CALL db.resampleOutdatedIndexes()")
     await run(driver, "CALL db.prepareForReplanning(600)")
+    await wait_for_checkpoint(driver)
+
+
+def completed_checkpoints() -> int | None:
+    """How many checkpoints the server's log reports as completed; None when it cannot be read."""
+    container = os.environ.get("BENCH_CONTAINER")
+    if not container:
+        return None
+    command = ["docker", "exec", container, "sh", "-c", "cat /logs/debug.log* /var/lib/neo4j/logs/debug.log* 2>/dev/null"]
+    found = subprocess.run(command, check=False, capture_output=True, text=True, errors="replace")  # noqa: S603
+    return found.stdout.count("checkpoint completed in") or None
+
+
+async def wait_for_checkpoint(driver: Any) -> None:
+    """Wait until everything written so far is flushed, at most `CHECKPOINT_WAIT_S`, and say so if it was not.
+
+    The first checkpoint to complete may have started before the last write, so it waits for a second.
+    The server skips a checkpoint when nothing was written since the last, hence a write before each.
+    """
+    if not os.environ.get("BENCH_CONTAINER"):
+        return
+    deadline = time.perf_counter() + CHECKPOINT_WAIT_S
+    for _ in range(2):
+        before = completed_checkpoints() or 0
+        await run(driver, "MERGE (t:BenchTick) SET t.at = timestamp()")
+        while (completed_checkpoints() or 0) <= before:
+            if time.perf_counter() > deadline:
+                print("no completed checkpoint seen in the server's log; the next timing may include the seed's flush", file=sys.stderr, flush=True)
+                return
+            await asyncio.sleep(1)
 
 
 # ── The indexes ──────────────────────────────────────────────────────────
@@ -236,12 +273,12 @@ async def use_indexes(driver: Any, stream: str, mode: str) -> dict[str, Any]:
     }[mode]
     built: dict[str, Any] = {}
     for statement in wanted:
-        await run(driver, "CALL db.checkpoint()")
+        await wait_for_checkpoint(driver)
         before, started = index_store_mib(), time.perf_counter()
         await run(driver, statement)
         await run(driver, "CALL db.awaitIndexes(7200)")
         built = {"index_build_s": round(time.perf_counter() - started, 1)}
-        await run(driver, "CALL db.checkpoint()")
+        await wait_for_checkpoint(driver)
         after = index_store_mib()
         if before is not None and after is not None:
             built["index_mib"] = round(after - before, 1)
